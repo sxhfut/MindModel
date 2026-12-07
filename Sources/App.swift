@@ -11,6 +11,20 @@ struct ChatMsg: Identifiable, Equatable {
     var images: [String] = []
 }
 
+/// 输入意图的轻量识别。只用来在界面上提前说明能力边界，不参与请求构造。
+enum ChatIntent {
+    /// 用户是不是在要求「画图 / 生成图片」。
+    /// Ollama 里的模型只有文本生成与看图理解，没有任何文生图能力；
+    /// 不提示的话，模型会自己编一句「图片生成调用失败」，用户以为软件坏了。
+    nonisolated static func looksLikeImageGen(_ text: String) -> Bool {
+        let t = text.lowercased()
+        let keys = ["生成图片", "生成照片", "生成一张图", "生成一幅", "画一张", "画个",
+                    "画一幅", "帮我画", "来一张图", "来张图", "文生图", "出图",
+                    "画出来", "image generation", "generate an image", "draw me", "make a picture"]
+        return keys.contains { t.contains($0) }
+    }
+}
+
 /// 一次导入的完整模型：主文件 + 可选投影器 + 其余分片
 struct ModelBundle {
     var main: GGUFInfo

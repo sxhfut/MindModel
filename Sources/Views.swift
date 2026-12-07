@@ -3085,6 +3085,12 @@ struct ChatView: View {
                             .focused($inputFocused)
                             .padding(.vertical, 4)
                     }
+                    // 想画图时提前说清能力边界，别等发出去才看到模型自己编「调用失败」
+                    if ChatIntent.looksLikeImageGen(s.chatInput) {
+                        Text("这个模型只能看图、不能画图（Ollama 只跑文本与视觉理解，没有文生图）。要出图请用 ComfyUI / 即梦 / Midjourney，我可以先帮你写好提示词。")
+                            .font(.system(size: 11)).foregroundStyle(T.warn)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     HStack(spacing: 8) {
                         Button {
                             s.attachImages()
