@@ -246,6 +246,7 @@ struct PageStack: View {
             case .importGGUF: GGUFView()
             case .bench: BenchView()
             case .chat: ChatView()
+            case .imageGen: ImageGenView(st: s.img)
             case .agent: AgentView()
             case .about: AboutView()
             }
@@ -375,6 +376,7 @@ struct Header: View {
         case .importGGUF: return "任意 .gguf 均可导入，无模型白名单"
         case .bench: return "跳过估算，直接让 Ollama 跑一次"
         case .chat: return "用装好的模型直接对话，可带图片"
+        case .imageGen: return "文生图走另一套权重与运行时；这里标明每套究竟改到了哪一层"
         case .agent: return "让模型动手：读文件、搜代码、写文件、跑命令"
         case .about: return "出品单位、负责人、联系方式，以及哪些还没验证"
         }

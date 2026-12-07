@@ -44,3 +44,7 @@ Thumbs.db
 # 本地探针缓存与快照
 *.snapshot.png
 /tmp/
+
+# 生图运行时：sd.cpp 源码树体积 1.2 GB（含 ggml / cutlass 子模块），不入库。
+# 由 ./make-sd-runtime.sh 按需克隆并编译，产物 sd-cli 复制进 .app/Contents/Resources。
+vendors/

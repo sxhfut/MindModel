@@ -119,6 +119,7 @@ final class AppState: ObservableObject {
         case importGGUF = "导入 GGUF"
         case bench = "实测基准"
         case chat = "对话"
+        case imageGen = "生图"
         case agent = "智能体"
         case about = "关于"
         var id: String { rawValue }
@@ -134,6 +135,7 @@ final class AppState: ObservableObject {
             case .importGGUF: return "import"
             case .bench: return "bench"
             case .chat: return "chat"
+            case .imageGen: return "image"
             case .agent: return "agent"
             case .about: return "about"
             }
@@ -149,6 +151,7 @@ final class AppState: ObservableObject {
             case .importGGUF: return "shippingbox"
             case .bench: return "speedometer"
             case .chat: return "bubble.left.and.bubble.right"
+            case .imageGen: return "photo.artframe"
             case .agent: return "wrench.and.screwdriver"
             case .about: return "info.circle"
             }
@@ -156,6 +159,8 @@ final class AppState: ObservableObject {
     }
 
     @Published var tab: Tab = .overview
+    /// 生图页的状态。独立对象：生成时每秒刷进度与日志，并回 AppState 会带着整窗重算。
+    let img = ImageGenState()
     @Published var hw = Hardware()
     @Published var bandwidth: Double?
     @Published var measuring = false
@@ -2946,6 +2951,17 @@ struct MindModelApp: App {
                     if let p = ProcessInfo.processInfo.environment["MM_PROBE"], !p.isEmpty {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
                             state.probeModel(p)
+                        }
+                    }
+                    // 无人值守出图：MM_IMG=<模型 id> 启动即真跑一次文生图。
+                    // 与界面共用同一套参数组装与日志解析，用来复现「只转圈不出图」。
+                    if let m = ProcessInfo.processInfo.environment["MM_IMG"], !m.isEmpty {
+                        let p = ProcessInfo.processInfo.environment["MM_IMG_PROMPT"]
+                            ?? "a photo of a red apple on a wooden table, soft daylight"
+                        let ex = ProcessInfo.processInfo.environment["MM_IMG_EXIT"] == "1"
+                        let ps = ProcessInfo.processInfo.environment["MM_IMG_PRESET"]
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+                            state.img.autoRun(modelID: m, prompt: p, exitWhenDone: ex, preset: ps)
                         }
                     }
                     // 自动化视觉回归：MM_SNAPSHOT=<path> 时把当前界面离屏渲染成 PNG 后退出。

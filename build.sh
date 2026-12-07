@@ -26,7 +26,20 @@ swiftc -O -swift-version 5 \
   Sources/Agent.swift Sources/HFSearch.swift Sources/MSDownload.swift Sources/App.swift Sources/Views.swift \
   Sources/ModelNameDecoder.swift Sources/ModelNameViews.swift Sources/OnlineFit.swift \
   Sources/LabInfo.swift Sources/Report.swift Sources/AboutView.swift \
+  Sources/ImageGen.swift Sources/ImageGenView.swift \
   -o "$APP/Contents/MacOS/MindModel"
+
+echo "==> 生图运行时"
+# sd-cli 随包分发：用户拿到 .app 不需要装任何东西就能出图。
+# 源码树（vendors/）只在本机，不入库；没有就先 ./make-sd-runtime.sh。
+SD=vendors/stable-diffusion.cpp/build/bin/sd-cli
+if [ -x "$SD" ]; then
+  cp "$SD" "$APP/Contents/Resources/sd-cli"
+  chmod +x "$APP/Contents/Resources/sd-cli"
+  echo "    已内置 $(du -h "$APP/Contents/Resources/sd-cli" | cut -f1)"
+else
+  echo "    （缺 sd-cli，先运行 ./make-sd-runtime.sh；应用仍可使用，生图页会提示未就绪）"
+fi
 
 echo "==> 签名（ad-hoc）"
 codesign --force --deep --sign - "$APP" 2>/dev/null || echo "（跳过签名）"
