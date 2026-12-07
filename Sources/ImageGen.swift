@@ -146,8 +146,11 @@ struct ImgComponent: Identifiable, Equatable {
     /// 约多少字节。仅用于显示与进度估算；下载完成后以 HTTP Content-Length 复核，
     /// 两者不一致会明确提示，不静默放过。
     let bytes: Int64
+    /// 落盘用的文件名。仓库里叫 lora.safetensors 这种泛名时，本地改成有意义的
+    /// 名字——它同时是提示词 <lora:名:权重> 里的「名」。
+    var localName: String? = nil
 
-    var fileName: String { (path as NSString).lastPathComponent }
+    var fileName: String { localName ?? (path as NSString).lastPathComponent }
 
     /// 下载源。国内直连 huggingface.co 常被限到几十 KB/s，而 hf-mirror.com 是同一批
     /// 文件的完整镜像（实测 9 MB/s）。默认走镜像，可切回官方。
@@ -191,6 +194,26 @@ struct ImgModel: Identifiable, Equatable {
     var lora: ImgComponent? = nil
     /// 非商用等限制直接挂红标，避免用户下完 10 GB 才发现。
     var commercialUse: Bool
+    /// 单条模型对族默认采样参数的覆盖。少步蒸馏模型必须用 8 步 / cfg 1.0，
+    /// 沿用族默认的 30 步 / 3.0 会得到过曝且慢一倍的结果。
+    var stepsOverride: Int? = nil
+    var cfgOverride: Double? = nil
+
+    /// 实际生效的采样默认值。
+    var effectiveDefaults: (steps: Int, cfg: Double, sampler: String, size: Int) {
+        var d = family.defaults
+        if let s = stepsOverride { d.steps = s }
+        if let c = cfgOverride { d.cfg = c }
+        return d
+    }
+
+    /// 挂在提示词里的 LoRA 引用。sd.cpp 的 --lora-model-dir 只是解析目录，
+    /// 不写 <lora:名:权重> 就完全不生效（实测无任何 LoRA 日志）。
+    var loraTrigger: String? {
+        guard let l = components.first(where: { $0.role == .lora }) else { return nil }
+        let base = (l.fileName as NSString).deletingPathExtension
+        return "<lora:\(base):1.0>"
+    }
 
     var totalBytes: Int64 { components.reduce(0) { $0 + $1.bytes } + (lora?.bytes ?? 0) }
 
@@ -269,6 +292,42 @@ enum ImgCatalog {
             note: "与 Base 同架构，多了指令微调，画面更「听话」。编码器与 VAE 与 Base 共用，已在 Base 下载的不会重复下。",
             evidence: "同 Base；SFT 与 Base 共用 Qwen3.5-9B 编码器和 FLUX.2 VAE。",
             commercialUse: true),
+
+        ImgModel(
+            id: "moss-sft-8step",
+            title: "MOSS-Image SFT + 8 步蒸馏 LoRA",
+            family: .mossSFT,
+            tier: .official,
+            license: "Apache-2.0",
+            licenseNote: "可商用",
+            components: [
+                ImgComponent(role: .diffusion,
+                             repo: "leejet/MOSS-Image-SFT-GGUF",
+                             path: "MOSS-Image-SFT-Q4_K.gguf",
+                             bytes: 3_327_400_800),
+                ImgComponent(role: .textEncoder,
+                             repo: "unsloth/Qwen3.5-9B-GGUF",
+                             path: "Qwen3.5-9B-Q4_K_M.gguf",
+                             bytes: 5_680_522_464),
+                ImgComponent(role: .vae,
+                             repo: "Comfy-Org/MOSS-Image",
+                             path: "vae/flux2-vae.safetensors",
+                             bytes: 336_211_292),
+                ImgComponent(role: .tokenizer,
+                             repo: "OpenMOSS-Team/MOSS-Image-Base",
+                             path: "tokenizer/tokenizer.json",
+                             bytes: 19_989_325),
+                ImgComponent(role: .lora,
+                             repo: "lodestones/MOSS-Image-SFT-8-steps-dmd",
+                             path: "lora.safetensors",
+                             bytes: 1_189_176_800,
+                             localName: "moss-8step-dmd.safetensors"),
+            ],
+            note: "把 30 步压到 8 步、cfg 1.0，出图快约 4 倍。注意：作者原始配方还需要 time_embedding 替换与自定义 data-space DMD 采样器，sd.cpp 这两样都没有，这里走的是普通 LoRA 通道——格式兼容（756/756 张量全部命中），但不是作者原始配方，复杂提示词的保真度可能不如 30 步。",
+            evidence: "实测：sd-cli 报「diffusion: (756 / 756) LoRA tensors have been applied」；512²/8 步/cfg 1.0 用时 16 秒出图。",
+            commercialUse: true,
+            stepsOverride: 8,
+            cfgOverride: 1.0),
 
         // ── Qwen-Image 2.1 ────────────────────────────────────────────────
         ImgModel(
@@ -456,9 +515,16 @@ enum ImgRuntime {
         return dir
     }
 
-    /// 组件在本地应有的路径。所有文件平坦放在模型目录下，避免 sd-cli 相对路径踩坑。
+    /// 组件在本地应有的路径。普通组件平坦放在族目录下，避免 sd-cli 相对路径踩坑；
+    /// LoRA 单独放进 loras/ 子目录——sd.cpp 的 --lora-model-dir 是「加载该目录下全部 LoRA」的
+    /// 语义，混在权重目录里会把编码器也当 LoRA 去读。
     static func localURL(_ c: ImgComponent, model: ImgModel) -> URL {
-        modelDir(model).appendingPathComponent(c.fileName)
+        if c.role == .lora {
+            let d = modelDir(model).appendingPathComponent("loras", isDirectory: true)
+            try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+            return d.appendingPathComponent(c.fileName)
+        }
+        return modelDir(model).appendingPathComponent(c.fileName)
     }
 
     static func installedSize(_ c: ImgComponent, model: ImgModel) -> Int64? {
@@ -543,6 +609,8 @@ final class ImageGenState: ObservableObject {
     /// MOSS-Image 实测 512² 为 3.0 s/步、1024² 为 19.4 s/步（相差 6.5 倍），
     /// 换算指数按实测拟合约 2.7 次方——接近注意力/线性的混合代价，不是线性的 2 倍。
     @Published var measured: (px: Int, secPerStep: Double)? = nil
+    /// 本次运行中引擎最近报告的每步秒数（来自进度行的 s/it）。
+    @Published var liveStepSec: Double = 0
 
     /// 按实测值外推到当前尺寸的预计耗时（秒）。没有实测值时返回 nil，界面不显示估算。
     var estimatedSeconds: Double? {
@@ -585,7 +653,7 @@ final class ImageGenState: ObservableObject {
     /// 切模型时把参数同步成该族的默认值。不这么做的话，用 MOSS 的 cfg 3.0 去跑
     /// Qwen-Image 2.1（官方要求 5.0）会明显糊，用户会以为是模型不行。
     func adoptDefaults(for m: ImgModel) {
-        let d = m.family.defaults
+        let d = m.effectiveDefaults
         options.steps = d.steps
         options.cfg = d.cfg
         options.sampler = d.sampler
@@ -620,7 +688,7 @@ final class ImageGenState: ObservableObject {
     }
 
     func apply(_ p: Preset, for m: ImgModel) {
-        let base = m.family.defaults
+        let base = m.effectiveDefaults
         options.width = p.size
         options.height = p.size
         options.steps = p.steps(base: base.steps)
@@ -647,6 +715,8 @@ final class ImageGenState: ObservableObject {
     /// 已下过的文件不重复下载（靠文件名判重，同一文件名即同一份权重）。
     private func download(_ m: ImgModel, onlyMissing: Bool, restrictTo: ImgComponent? = nil) async {
         let dir = ImgRuntime.modelDir(m)
+        let loraDir = ImgRuntime.localURL(ImgComponent(role: .lora, repo: "-", path: "x", bytes: 0), model: m)
+            .deletingLastPathComponent()
         var lastBytes: Int64 = 0
         var lastTime = Date()
         for c in m.components {
@@ -661,7 +731,8 @@ final class ImageGenState: ObservableObject {
             let src = ImgComponent.Source(rawValue: self.dlSource) ?? .mirror
             let meta = await HFMeta.fetch(repo: c.repo, host: host)[c.path]
             do {
-                let saved = try await MSDownload.download(url: c.remoteURL(src), saveName: c.fileName, to: dir) { recv, total in
+                let target = c.role == .lora ? loraDir : dir
+                let saved = try await MSDownload.download(url: c.remoteURL(src), saveName: c.fileName, to: target) { recv, total in
                     Task { @MainActor in
                         let frac = total > 0 ? min(1, Double(recv) / Double(total)) : 0
                         self.dlProgress[c.id] = frac
@@ -720,11 +791,13 @@ final class ImageGenState: ObservableObject {
             guard let flag = c.role.flag else { continue }
             a += [flag, ImgRuntime.localURL(c, model: m).path]
         }
-        if m.lora != nil {
-            // LoRA 通过目录 + 触发词生效，sd.cpp 不接受单文件路径。
-            a += ["--lora-model-dir", ImgRuntime.modelDir(m).path]
+        if m.components.contains(where: { $0.role == .lora }) {
+            // LoRA 是目录语义（--lora-model-dir 会加载目录下全部 LoRA），不接受单文件路径。
+            a += ["--lora-model-dir", ImgRuntime.modelDir(m).appendingPathComponent("loras").path]
         }
-        a += ["-p", prompt.isEmpty ? "a photo of a red apple on a wooden table" : prompt]
+        var text = prompt.isEmpty ? "a photo of a red apple on a wooden table" : prompt
+        if let trig = m.loraTrigger, !text.contains("<lora:") { text += " " + trig }
+        a += ["-p", text]
         if !options.negative.isEmpty { a += ["-n", options.negative] }
         a += ["-W", "\(options.width)", "-H", "\(options.height)"]
         a += ["--steps", "\(options.steps)"]
@@ -742,6 +815,12 @@ final class ImageGenState: ObservableObject {
 
     func generate() {
         guard !running else { return }
+        // 先清空上一次的产物与错误。下面有若干「守卫失败直接 return」的分支，
+        // 若不清，界面上会留着上一轮的图，无人值守判定也会把失败读成成功。
+        outputs = []
+        error = nil
+        progress = 0
+        liveStepSec = 0
         let m = selected
         guard let bin = runtimePath ?? ImgRuntime.binaryPath() else {
             error = "找不到生图运行时 sd-cli。请重新构建应用（./build.sh），或在「运行时」卡片里点安装。"
@@ -865,6 +944,14 @@ final class ImageGenState: ObservableObject {
                 if tok.hasSuffix("%"), let v = Double(tok.dropLast()) {
                     progress = max(progress, min(0.99, v / 100))
                 }
+                // 引擎自己报的 s/it 才是真实每步耗时。用「总耗时 ÷ 步数」会把权重加载
+                // （9 GB 约 5-20 秒）摊进去，同样的 10 步可能报出 1.7 或 3.8 两个数字。
+                if tok.hasSuffix("s/it"), let v = Double(tok.dropLast(4)), v > 0 {
+                    self.liveStepSec = v
+                }
+                if tok.hasSuffix("it/s"), let v = Double(tok.dropLast(4)), v > 0 {
+                    self.liveStepSec = 1 / v
+                }
             }
             if s.contains("decod") || s.contains("VAE") { status = "解码 VAE…" }
         }
@@ -918,7 +1005,7 @@ final class ImageGenState: ObservableObject {
         if !files.isEmpty {
             progress = 1
             UserDefaults.standard.set(dir.path, forKey: lastRunKey)
-            let per = options.steps > 0 ? elapsed / Double(options.steps) : 0
+            let per = liveStepSec > 0 ? liveStepSec : (options.steps > 0 ? elapsed / Double(options.steps) : 0)
             if per > 0 { measured = (px: options.width, secPerStep: per) }
             status = "完成 · \(String(format: "%.1f", elapsed))s · \(files.count) 张 · \(String(format: "%.1f", per))s/步"
             return
@@ -978,7 +1065,7 @@ extension ImageGenState {
                 if self.running && Date() < deadline { return }
                 t.invalidate()
                 if self.running { self.cancel() }
-                let ok = !self.outputs.isEmpty
+                let ok = self.error == nil && !self.outputs.isEmpty
                 let first = self.outputs.first?.path ?? "-"
                 let e = self.error?.replacingOccurrences(of: "\n", with: " ⏎ ") ?? "-"
                 print("MM_IMG_RESULT \(ok ? "OK" : "FAIL") model=\(m.id) files=\(self.outputs.count) path=\(first) elapsed=\(String(format: "%.1f", self.elapsed))s error=\(e)")

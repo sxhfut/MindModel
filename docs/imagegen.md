@@ -67,10 +67,45 @@ Turbo 8 步 / 1.0；Qwen-Image 1.0 20 步 / 2.5）。这些数值不对，画面
 
 衍生品不能超出母许可范围：2.1 的去审查衍生仍是研究许可。
 
+## 4.5 LoRA 与少步加速（实测结论）
+
+`--lora-model-dir` **不会**自动加载目录下所有 LoRA，它只是解析提示词里
+`<lora:文件名去扩展名:权重>` 的**查找目录**。不写引用就完全不生效（实测连一行 LoRA 日志都没有）。
+
+写对之后是生效的：`lodestones/MOSS-Image-SFT-8-steps-dmd` 的 kohya 格式 LoRA 被完整接受，
+日志为 `diffusion: (756 / 756) LoRA tensors have been applied`，512² / 8 步 / cfg 1.0 出图 13 秒。
+
+但要注意它不是「完整的蒸馏配方」：作者还要求替换 `time_embedding.safetensors`
+（含 `shared_block_modulation.bias` / `video_head_modulation.bias`）并使用自定义
+data-space DMD 采样器（`dataspace.safetensors` 的 `latent_mix.Q` / `step_codes`），
+且蒸馏增量小于 bf16 舍入步、需 fp32。sd.cpp 这三样都没有，所以这里得到的是
+「普通 LoRA + euler」的近似。实测画面正常，但复杂提示词的保真度可能不及 30 步。
+
+真正的少步加速应当用**为少步训练的整模型**，例如 Qwen-Image-2.1 Turbo（8 步 / cfg 1.0 / euler）。
+
 ## 5. 内容边界
 
 无审查 ≠ 可生成违法内容。本地运行没有平台过滤器，法律责任随使用者。
 涉及未成年人的性化内容、未经同意的真人伪造，任何情况下不协助。
+
+## 5.5 实测记录（2026-12-08，M5 Max / 128 GB）
+
+同一提示词「雨后的江南石桥，青苔与水痕，晨雾，胶片质感」，草稿档 512²，走应用内同一条链路：
+
+| 条目 | 层级 | 出图 | 耗时 | 条件 |
+|---|---|---|---|---|
+| MOSS-Image Base Q4_K | 官方原版 | ✅ | 17–38 s | 10 步 / cfg 3.0 |
+| MOSS-Image SFT Q4_K | 官方原版 | ✅ | 17.5 s | 10 步 / cfg 3.0 |
+| MOSS SFT + 8 步蒸馏 LoRA | 官方 + LoRA | ✅ 756/756 张量 | 13.0 s | 8 步 / cfg 1.0 |
+| ChatR Omni Q4_K_M | **改了图像权重** | ✅ | 25.0 s | 11 步 / cfg 5.0 |
+| Qwen-Image 2.1 Turbo + 消融编码器 | 只换编码器 | ✅ | 11.5 s | 8 步 / cfg 1.0 |
+| 「Qwen-Image-2.1-Uncensored」Q4_K_M | 只是量化 | ✅ | 25.0 s | 11 步 / cfg 5.0 |
+
+结论：**这四套在 sd.cpp 上都能正常加载与出图**，差异不在「能不能出」，而在它们各自改了什么。
+「只是量化」那条与「改了图像权重」那条在相同参数下耗时相同（25.0 s），与「只是量化」的自述一致。
+
+未做：官方 Qwen-Image-2.1 Q4_K 未下载，所以没做「官方 vs 衍生」的同题三图对比；
+去审查的**效果**本身未验证——那需要 NSFW 提示词，不在本应用的验证职责内，也不代跑。
 
 ## 6. 出图链路的技术约束
 
