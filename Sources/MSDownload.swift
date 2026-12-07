@@ -71,6 +71,14 @@ actor ProgressMeter {
     }
 }
 
+/// 分片目录的布局凭据：这批 part-N 是按「多大文件 / 多少段」切出来的。
+/// 分段数一变，part-N 对应的字节区间就完全不同，绝不能当续传基础。
+/// 落盘主要是给排查留证据；真正的防错由 downloadRange 的逐片长度校验完成。
+private struct PartsMeta: Codable {
+    let total: Int64
+    let segments: Int
+}
+
 /// 魔搭下载客户端。
 enum MSDownload {
     static let host = "https://modelscope.cn/api/v1/models"
@@ -251,6 +259,12 @@ enum MSDownload {
         let partsDir = dir.appendingPathComponent("\(saveName).parts", isDirectory: true)
         try? FileManager.default.createDirectory(at: partsDir, withIntermediateDirectories: true)
 
+        // 落盘本次布局凭据，供事后排查「进度为何停住」。
+        // 注意：这里刻意不因为分段数变化就清空整个 .parts —— 用户在 8/10 段之间
+        // 切换时，旧分片里仍有可复用的正确字节。逐片有效性由 downloadRange 判定。
+        let metaURL = partsDir.appendingPathComponent("meta.json")
+        try? JSONEncoder().encode(PartsMeta(total: total, segments: segmentCount)).write(to: metaURL)
+
         for _ in 0...maxRetries {
             if Task.isCancelled { throw CancellationError() }
 
@@ -317,11 +331,22 @@ enum MSDownload {
                               onPartProgress: @escaping (Int64) -> Void) async -> Error? {
         // 该段已存在的字节（断点续传）
         var resume: Int64 = 0
+        let segLen = to - from + 1
         if let a = try? FileManager.default.attributesOfItem(atPath: part.path),
            let sz = a[.size] as? Int64, sz > 0 {
-            resume = sz
+            if sz > segLen {
+                // 分片比本段还长 ⇒ 一定是另一套分段布局留下的脏数据。
+                // 典型场景：分段数从 8 调到 10 后，旧 8 段分片（每片 7.43 GB）
+                // 全都大于新 10 段的段长（5.94 GB），旧逻辑用「>= 就算完成」把它们
+                // 全部跳过，进度虚高，且 merge 会把多余字节一并写进最终文件。
+                // 这里把脏片改名隔离（不删除），从零重下这一段。
+                let stale = part.deletingLastPathComponent()
+                    .appendingPathComponent("\(part.lastPathComponent).stale-\(Int(Date().timeIntervalSince1970))")
+                try? FileManager.default.moveItem(at: part, to: stale)
+            } else {
+                resume = sz
+            }
         }
-        let segLen = to - from + 1
         if resume >= segLen {
             onPartProgress(segLen)
             return nil
@@ -368,12 +393,20 @@ enum MSDownload {
             FileManager.default.createFile(atPath: dest.path, contents: nil)
             let out = try FileHandle(forWritingTo: dest)
             defer { try? out.close() }
-            for (idx, _) in ranges.sorted(by: { $0.index < $1.index }) {
+            let sorted = ranges.sorted(by: { $0.index < $1.index })
+            for (i, r) in sorted.enumerated() {
+                let idx = r.index
+                // 每段应有长度由相邻段起点推出，最后一段补到 total。
+                let expectedLen: Int64 = (i == sorted.count - 1)
+                    ? total - r.from
+                    : sorted[i + 1].from - r.from
                 let p = parts.appendingPathComponent("part-\(idx)")
-                guard FileManager.default.fileExists(atPath: p.path),
+                guard let a = try? FileManager.default.attributesOfItem(atPath: p.path),
+                      let sz = a[.size] as? Int64, sz == expectedLen,
                       let fin = FileHandle(forReadingAtPath: p.path) else {
+                    try? FileManager.default.removeItem(at: dest)
                     return NSError(domain: "MS", code: -5,
-                                   userInfo: [NSLocalizedDescriptionKey: "合并时缺失分片 part-\(idx)"])
+                        userInfo: [NSLocalizedDescriptionKey: "合并前校验失败：part-\(idx) 缺失或长度不符（期望 \(expectedLen) 字节）"])
                 }
                 defer { try? fin.close() }
                 // 分块流式拷贝，每块 8 MB，避免大段整读进内存
@@ -383,9 +416,16 @@ enum MSDownload {
                     try out.write(contentsOf: chunk)
                 }
             }
+            let finalSize = try out.offset()
             try out.synchronize()
+            if finalSize != UInt64(total) {
+                try? FileManager.default.removeItem(at: dest)
+                return NSError(domain: "MS", code: -6,
+                    userInfo: [NSLocalizedDescriptionKey: "合并后大小不符（\(finalSize)/\(total)），已阻止生成损坏文件"])
+            }
             return nil
         } catch {
+            try? FileManager.default.removeItem(at: dest)
             return error
         }
     }
@@ -453,13 +493,17 @@ struct DownloadRecord: Codable, Identifiable, Equatable {
         // 单文件直下
         if let a = try? FileManager.default.attributesOfItem(atPath: localPath.path),
            let sz = a[.size] as? Int64 {
-            return sz
+            return min(sz, totalSize)
         }
-        // 分段下载：累计 .parts 各分片
+        // 分段下载：只累计有效的 part-<序号> 分片。
+        // 排除 meta.json 与被隔离的 .stale-* 脏片；并封顶到 totalSize。
+        // 否则残留分片会把进度推过 100%，任务会被误判「已完成」。
         var sum: Int64 = 0
         let parts = localPartsDir
         if let names = try? FileManager.default.contentsOfDirectory(atPath: parts.path) {
-            for n in names {
+            for n in names where n.hasPrefix("part-")
+                        && !n.dropFirst(5).isEmpty
+                        && n.dropFirst(5).allSatisfy({ $0.isNumber }) {
                 let p = parts.appendingPathComponent(n)
                 if let a = try? FileManager.default.attributesOfItem(atPath: p.path),
                    let sz = a[.size] as? Int64 {
@@ -467,7 +511,7 @@ struct DownloadRecord: Codable, Identifiable, Equatable {
                 }
             }
         }
-        return sum
+        return min(sum, totalSize)
     }
 
     /// 续传进度 0~1
@@ -479,8 +523,14 @@ struct DownloadRecord: Codable, Identifiable, Equatable {
         String(format: "%.0f%%", progress * 100)
     }
 
-    /// 是否已完整（无需续传）
-    var isComplete: Bool { downloadedBytes >= totalSize }
+    /// 是否已完整：只有最终文件落盘、且字节数精确等于远端总大小才算完成。
+    /// 绝不能用 .parts 分片累计判断 —— 分片目录可能残留另一套分段布局的旧文件，
+    /// 累计值会虚高甚至超过 total，导致任务被误判完成、续传凭据被清除。
+    var isComplete: Bool {
+        guard let a = try? FileManager.default.attributesOfItem(atPath: localPath.path),
+              let sz = a[.size] as? Int64, sz == totalSize else { return false }
+        return true
+    }
 
     var localPath: URL {
         DownloadRecord.downloadDir.appendingPathComponent(fileName)

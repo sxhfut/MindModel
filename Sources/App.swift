@@ -379,10 +379,11 @@ final class AppState: ObservableObject {
 
     /// 刷新「可续传」下载记录：读持久化记录，筛掉已完整下载（或文件已不存在）的，保留半截的。
     func refreshResumeRecords() {
-        let records = DownloadStore.load().filter { $0.downloadedBytes > 0 && !$0.isComplete }
-        // 顺带清理已完整/已消失的记录
-        DownloadStore.save(DownloadStore.load().filter { $0.downloadedBytes > 0 && !$0.isComplete })
-        resumeRecords = records
+        // 只刷新 UI，绝不写回删除。
+        // 旧实现会顺手 save(filter 后的列表)，一旦分片累计被脏数据推过 total，
+        // 就会把用户的续传凭据永久抹掉 —— 表现正是「进度停在某个百分比、恢复列表变空」。
+        // 记录只在用户显式丢弃、或续传成功时才移除。
+        resumeRecords = DownloadStore.load().filter { $0.downloadedBytes > 0 && !$0.isComplete }
     }
 
     /// 继续下载某个中断的任务（从持久化记录恢复，靠 Range 断点续传）。
@@ -1114,6 +1115,34 @@ final class AppState: ObservableObject {
             resumeDownload(rec)
         }
         toast = "已恢复 \(records.count) 个下载"
+    }
+
+    /// 无人值守抓取单个配套文件（mmproj / MTP head 等）。
+    /// 走与在线模型下载完全相同的 MSDownload.download（Range 分段 + 断点续传 +
+    /// 停滞看门狗），避免外部 curl 在受管网络里被限速或改写 Range。
+    func fetchDirect(url: URL, saveName: String) {
+        Task {
+            do {
+                let saved = try await MSDownload.download(
+                    url: url, saveName: saveName, to: Self.downloadDir()
+                ) { recv, total in
+                    Task { @MainActor in
+                        self.msDownloading = (path: "配套文件 \(saveName)", received: recv, total: total)
+                    }
+                }
+                await MainActor.run {
+                    self.msDownloading = nil
+                    self.toast = "配套文件下载完成 \(saveName)"
+                    print("MM_FETCH_DONE \(saved.path)")
+                }
+            } catch {
+                await MainActor.run {
+                    self.msDownloading = nil
+                    self.toast = "配套文件下载失败：\(error.localizedDescription)"
+                    print("MM_FETCH_ERROR \(error.localizedDescription)")
+                }
+            }
+        }
     }
 
     // MARK: - 批量下载队列
@@ -2610,6 +2639,21 @@ struct MindModelApp: App {
                 .frame(minWidth: 1040, minHeight: 700)
                 .onAppear {
                     if state.hw.ramGB == 0 { state.boot() }
+                    // 无人值守续传：MM_AUTORESUME=1 时启动即恢复全部未完成任务。
+                    // 用于下载异常修复后自动接管，不必人工点「全部恢复」。
+                    if ProcessInfo.processInfo.environment["MM_AUTORESUME"] == "1" {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                            state.resumeAllDownloads()
+                        }
+                    }
+                    // 无人值守补配套文件：MM_FETCH_URL + MM_FETCH_NAME 同时给定时自动下载。
+                    if let u = ProcessInfo.processInfo.environment["MM_FETCH_URL"],
+                       let name = ProcessInfo.processInfo.environment["MM_FETCH_NAME"],
+                       let url = URL(string: u) {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                            state.fetchDirect(url: url, saveName: name)
+                        }
+                    }
                     // 自动化视觉回归：MM_SNAPSHOT=<path> 时把当前界面离屏渲染成 PNG 后退出。
                     // 不依赖窗口焦点与录屏权限，CI 里也能跑。
                     if let out = ProcessInfo.processInfo.environment["MM_SNAPSHOT"] {
