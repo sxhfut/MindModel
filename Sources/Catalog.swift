@@ -433,6 +433,9 @@ struct OllamaManifest: Identifiable {
     var params = "—"            // model_type，如 14.8B
     var family = "—"            // model_family
     var capabilities: [String] = []
+    /// manifest 里带 projector / vision 层。这是「能看图」的硬证据：
+    /// 用 Modelfile 从本地 GGUF 建的模型，config 常不写 capabilities。
+    var hasProjectorLayer = false
     var contextLen = 0
     var remote = false          // 有 remote_host 就是云端模型，权重不在本地
 }
@@ -469,9 +472,10 @@ enum ModelAudit {
         let fm = FileManager.default
         let root = Self.root
         d.root = root
-        let mroot = root + "/manifests"
+        let legacyRoot = root + "/manifests"
+        let v2Root = root + "/manifests-v2"
         let broot = root + "/blobs"
-        guard fm.fileExists(atPath: mroot) else { return d }
+        guard fm.fileExists(atPath: legacyRoot) || fm.fileExists(atPath: v2Root) else { return d }
         d.rootExists = true
 
         // 1) blobs：sha256-<hex> → digest
@@ -487,18 +491,47 @@ enum ModelAudit {
             }
         }
 
-        // 2) manifests：registry.ollama.ai/library/<模型>/<标签>
+        // 2) manifests：必须同时读新旧两种布局，否则「无主」判定会全盘失真。
+        //   旧版：manifests/registry.ollama.ai/library/<模型>/<标签>，普通 JSON 文件
+        //   新版：manifests-v2/ollama.com/library/<模型>/<标签>，是指向
+        //         blobs/sha256-<digest> 的符号链接，链接目标的内容才是 manifest JSON。
+        //   只读旧目录时，新装/自建的模型一个都看不见 → 它们的权重全被算成孤儿，
+        //   回收按钮会把正在用的模型删掉（本机实测误判 121.38 GB / 61 个 blob）。
         var referenced = Set<String>()
-        if let en = fm.enumerator(atPath: mroot) {
+        var seenTags = Set<String>()
+        for mroot in [v2Root, legacyRoot] {
+            guard fm.fileExists(atPath: mroot),
+                  let en = fm.enumerator(atPath: mroot) else { continue }
             for case let rel as String in en {
                 let full = mroot + "/" + rel
-                guard let data = fm.contents(atPath: full),
-                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                var isDir: ObjCBool = false
+                guard fm.fileExists(atPath: full, isDirectory: &isDir),
+                      !isDir.boolValue else { continue }
+
+                var data = fm.contents(atPath: full)
+                if let dest = try? fm.destinationOfSymbolicLink(atPath: full) {
+                    // 符号链接目标 blob 就是 manifest 本体，属于活跃数据，不能算孤儿
+                    let dg = (dest as NSString).lastPathComponent
+                    if dg.hasPrefix("sha256-") {
+                        referenced.insert(dg.replacingOccurrences(of: "sha256-", with: "sha256:"))
+                    }
+                    if data == nil {
+                        let resolved = ((full as NSString).deletingLastPathComponent as NSString)
+                            .appendingPathComponent(dest)
+                        data = fm.contents(atPath: (resolved as NSString).standardizingPath)
+                    }
+                }
+                guard let raw = data,
+                      let obj = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
                       let layers = obj["layers"] as? [[String: Any]] else { continue }
                 let parts = rel.split(separator: "/").map(String.init)
                 guard parts.count >= 2 else { continue }
                 let tag = parts[parts.count - 1]
                 let base = parts[parts.count - 2]
+                let tagName = "\(base):\(tag)"
+                // 新旧目录里同名 tag 常同时存在，以新目录为准只记一次
+                guard !seenTags.contains(tagName) else { continue }
+                seenTags.insert(tagName)
                 var digests: [String] = []
                 var bytes: Int64 = 0
                 if let cfg = obj["config"] as? [String: Any], let dg = cfg["digest"] as? String {
@@ -512,16 +545,23 @@ enum ModelAudit {
                 }
                 let missing = digests.filter { blobs[$0] == nil }
                 referenced.formUnion(digests)
+                // projector 层是「这个注册能看图」的硬证据。用 Modelfile 从本地 GGUF
+                // 创建的模型，config blob 里常常没有 capabilities，只能靠层类型判断。
+                let hasProjector = layers.contains { l in
+                    guard let mt = l["mediaType"] as? String else { return false }
+                    return mt.contains("projector") || mt.contains("vision")
+                }
                 let mtime = (try? fm.attributesOfItem(atPath: full))?[.modificationDate] as? Date
                 var man = OllamaManifest(
-                    name: "\(base):\(tag)", path: full,
+                    name: tagName, path: full,
                     sizeGB: Double(bytes) / 1_000_000_000.0,
                     layerCount: layers.count, modified: mtime, missing: missing)
+                man.hasProjectorLayer = hasProjector
                 if let cfg = obj["config"] as? [String: Any],
                    let cd = cfg["digest"] as? String,
                    let bp = blobs[cd]?.1,
-                   let raw = fm.contents(atPath: bp),
-                   let meta = try? JSONSerialization.jsonObject(with: raw) as? [String: Any] {
+                   let metaRaw = fm.contents(atPath: bp),
+                   let meta = try? JSONSerialization.jsonObject(with: metaRaw) as? [String: Any] {
                     if let v = meta["file_type"] as? String { man.quant = v }
                     if let v = meta["model_type"] as? String { man.params = v }
                     if let v = meta["model_family"] as? String { man.family = v }
@@ -581,7 +621,7 @@ extension DiskScan {
             out.append(HealthIssue(
                 id: "missing-\(m.name)", severity: .critical,
                 title: "\(m.name) 缺 \(m.missing.count) 个数据层，加载会失败",
-                detail: "manifest 里声明了这些层，但 blobs 目录里找不到。常见于下载中断或手动清理过 blob。删除后重新拉取即可修复。",
+                detail: "manifest 里声明了这些层，但 blobs 目录里找不到。常见于下载中断或手动清理过 blob。删除后重新拉取即可修复。此时引用关系不完整，本应用会禁用「无主数据块回收」，避免把仍被引用的权重误判成垃圾。",
                 model: m.name))
         }
 
@@ -590,7 +630,7 @@ extension DiskScan {
             out.append(HealthIssue(
                 id: "orphan", severity: .warning,
                 title: String(format: "有 %.1f GB 无主数据块可回收", reclaimableGB),
-                detail: "\(orphanBlobs.count) 个 blob 没有被任何模型引用。`ollama list` 看不到它们，但确实占着磁盘。本应用不会自动删——确认后可用下方按钮清理。"))
+                detail: "\(orphanBlobs.count) 个 blob 没有被任何模型引用。`ollama list` 看不到它们，但确实占着磁盘。本应用不会自动删，且必须二次确认；确认后只移入废纸篓，可随时恢复。"))
         }
 
         // 装得下 ≠ 跑得动

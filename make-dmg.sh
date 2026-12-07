@@ -108,7 +108,9 @@ hdiutil verify "$OUT" 2>&1 | tail -3
 
 # 挂载后逐项确认内容真的在卷里，而不是只看 hdiutil 说成功
 MNT=$(mktemp -d /tmp/mm-mnt.XXXXXX)
-rmdir "$MNT"
+# 受限环境（沙箱 / 只读 /tmp 策略）下 rmdir 可能被拒；不能让 set -e 把脚本
+# 中断在 --zip 之前。挂载失败本来就走下面的 else 分支，这里只需容忍失败。
+rmdir "$MNT" 2>/dev/null || true
 if hdiutil attach "$OUT" -mountpoint "$MNT" -nobrowse -quiet >/dev/null 2>&1; then
     for f in "MindModel.app/Contents/MacOS/MindModel" \
              "MindModel.app/Contents/Info.plist" \

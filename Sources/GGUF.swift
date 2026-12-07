@@ -13,6 +13,10 @@ struct GGUFInfo {
     var headCountKV: Int = 0
     var headCount: Int = 0
     var embeddingLength: Int = 0
+    /// mmproj 投影器输出维度。llama.cpp 要求它等于主模型的 embedding_length；
+    /// 不等时 Ollama 加载会 500："mismatch between text model (n_embd = ...) and mmproj"。
+    /// Qwen4 主模型 2048 / 正确投影器 2048 / Qwen3.8 投影器 2560，就是靠这个区分。
+    var projectionDim: Int = 0
     var tensorCount = 0
     var kv1k: Double = 0
     var paramsEstimated = false     // 未能读到张量表时按体积反推
@@ -220,7 +224,8 @@ enum GGUF {
             let watched = key == "general.architecture" || key == "general.name"
                 || key == "general.file_type"
                 || key == "split.count" || key == "split.no"
-                || key == "clip.has_vision_encoder" || key == "tokenizer.chat_template"
+                || key == "clip.has_vision_encoder" || key == "clip.vision.projection_dim"
+                || key == "tokenizer.chat_template"
                 || key.hasSuffix(".block_count") || key.hasSuffix(".context_length")
                 || key.hasSuffix(".attention.head_count_kv") || key.hasSuffix(".attention.head_count")
                 || key.hasSuffix(".embedding_length")
@@ -244,6 +249,7 @@ enum GGUF {
                     case key == "split.count": info.splitCount = max(1, sane(v, upTo: 100))
                     case key == "split.no": info.splitNo = min(sane(v, upTo: 100), 100)
                     case key == "clip.has_vision_encoder": info.hasVision = v > 0
+                    case key == "clip.vision.projection_dim": info.projectionDim = sane(v, upTo: 10_000_000)
                     default: break
                     }
                 }

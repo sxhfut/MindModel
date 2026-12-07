@@ -1178,17 +1178,26 @@ struct InstalledView: View {
     @EnvironmentObject var s: AppState
 
     var cloudCount: Int { s.installed.filter { s.isCloud($0) }.count }
+    /// 注册名累加值。Ollama 的 blob 是内容寻址的，多个注册名可以指向同一份权重，
+    /// 直接相加会把共享权重算很多遍（本机 3 个 qwen4 名字共享同一份 55 GiB）。
     var localGB: Double { s.installed.filter { !s.isCloud($0) }.reduce(0) { $0 + $1.sizeGB } }
+    /// 展示物理占用：blobs 目录实际文件大小，不按注册名重复计。
+    var physicalGB: Double { s.disk.blobTotalGB > 0.05 ? s.disk.blobTotalGB : localGB }
+    var referencedGB: Double {
+        s.disk.blobTotalGB > 0.05 ? max(0, s.disk.blobTotalGB - s.disk.reclaimableGB) : 0
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 10) {
                 MetricCard(title: "已装模型", value: "\(s.installed.count) 个",
-                           sub: "本地 \(s.installed.filter { !s.isCloud($0) }.count) 个"
+                           sub: "本地 \(s.installed.filter { !s.isCloud($0) }.count) 个注册名"
                                 + (cloudCount > 0 ? " · 云端 \(cloudCount) 个" : ""),
                            tint: .primary)
-                MetricCard(title: "占用磁盘", value: String(format: "%.0f GB", localGB),
-                           sub: String(format: "只算本地权重；仓库连同清单共 %.0f GB", s.disk.modelTotalGB),
+                MetricCard(title: "占用磁盘", value: String(format: "%.0f GB", physicalGB),
+                           sub: s.disk.blobTotalGB > 0.05
+                               ? String(format: "其中 %.0f GB 被引用；按注册名累加会虚报成 %.0f GB", referencedGB, localGB)
+                               : "还没体检，暂按注册名累加（含共享权重重复计）",
                            tint: .primary)
                 MetricCard(title: "可回收", value: String(format: "%.1f GB", s.disk.reclaimableGB),
                            sub: "无主数据块，未被任何模型引用",
@@ -1234,13 +1243,15 @@ struct InstalledView: View {
                                     .buttonStyle(.bordered).controlSize(.small)
                                     .tint(T.bad)
                                 } else if i.model == nil && s.disk.reclaimableGB > 0.05 {
-                                    // 孤儿数据块：给出回收入口
-                                    Button("回收 \(String(format: "%.1f GB", s.disk.reclaimableGB))") {
+                                    // 孤儿数据块：必须先二次确认，且 manifest 损坏时一律禁用
+                                    Button(s.hasBrokenManifest
+                                           ? "回收已禁用（引用关系不可信）"
+                                           : "回收 \(String(format: "%.1f GB", s.disk.reclaimableGB))") {
                                         s.reclaimOrphans()
                                     }
                                     .buttonStyle(.bordered).controlSize(.small)
-                                    .tint(T.warn)
-                                    .disabled(s.busy != nil)
+                                    .tint(s.hasBrokenManifest ? .secondary : T.warn)
+                                    .disabled(s.busy != nil || s.hasBrokenManifest)
                                 }
                             }
                         }
@@ -1250,6 +1261,14 @@ struct InstalledView: View {
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundStyle(.secondary).lineLimit(1).truncationMode(.head)
                     }
+                }
+                // 回收是破坏性操作：必须二次确认，且明确「移入废纸篓可恢复」。
+                // 放在体检卡片这一层，避免和外层「确认删除？」的 alert 互相覆盖。
+                .alert("确认回收无主数据块？", isPresented: $s.confirmReclaim) {
+                    Button("取消", role: .cancel) { }
+                    Button("移入废纸篓", role: .destructive) { s.performReclaim() }
+                } message: {
+                    Text("将把 \(s.disk.orphanBlobs.count) 个无主数据块（约 \(String(format: "%.1f", s.disk.reclaimableGB)) GB）移入废纸篓，可从废纸篓恢复。检测到的模型缺数据层状态下回收会被禁用。")
                 }
             }
 
@@ -2778,7 +2797,7 @@ struct BundleCard: View {
                 HStack(spacing: 8) {
                     TextField("模型名", text: Binding(
                         get: { item.name },
-                        set: { s.renameImport(path: item.id, to: $0) }
+                        set: { s.renameImport(id: item.id, to: $0) }
                     ))
                     .textFieldStyle(.roundedBorder)
                     .font(.system(size: 13, design: .monospaced))
@@ -2822,7 +2841,8 @@ struct BundleCard: View {
                     Text(why).font(.system(size: 12)).foregroundStyle(T.bad)
                         .fixedSize(horizontal: false, vertical: true)
                 } else if b.missingProjector {
-                    Text("看着像视觉模型，但同目录没有 mmproj。注册后只能处理文本。")
+                    // 有具体原因（例如投影维度不匹配被主动挡掉）时说清楚，不要只说「没找到」
+                    Text(b.projectorNote ?? "看着像视觉模型，但同目录没有 mmproj。注册后只能处理文本。")
                         .font(.system(size: 12)).foregroundStyle(T.warn)
                 } else if isEmbed {
                     Text("向量模型：注册后用 /api/embed 调用，不参与对话。")
@@ -2841,7 +2861,7 @@ struct BundleCard: View {
                     }
                     .buttonStyle(.bordered).controlSize(.small)
 
-                    Button("移出队列") { s.removeImport(path: item.id) }
+                    Button("移出队列") { s.removeImport(id: item.id) }
                         .buttonStyle(.bordered).controlSize(.small)
                         .disabled(item.status == .running)
 

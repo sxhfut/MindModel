@@ -19,6 +19,8 @@ struct ModelBundle {
     var suspectVision = false
     var missingProjector = false
     var onlyProjectorSelected = false
+    /// 被主动跳过的投影器及原因（例如 n_embd 不匹配），界面上要说明而不是静默丢弃
+    var projectorNote: String? = nil
 }
 
 /// 导入队列里的一项。模型名可改，注册状态独立，便于批量导入时逐条看结果。
@@ -30,7 +32,12 @@ enum ImportStatus: Equatable {
 }
 
 struct ImportItem: Identifiable {
-    var id: String { bundle.main.path }
+    /// 唯一 id 必须是实例级 UUID，不能用文件路径：同一路径被登记两次时
+    /// 会产生两个相同 id，导致 ForEach 重复渲染、状态只更新第一条、
+    /// 「移出队列」一次删掉两条。路径另存为 path 供去重与展示。
+    let uid = UUID()
+    var id: String { uid.uuidString }
+    var path: String { bundle.main.path }
     var bundle: ModelBundle
     var name: String
     var status: ImportStatus = .idle
@@ -257,6 +264,8 @@ final class AppState: ObservableObject {
     @Published var picked = Set<String>()          // 已勾选的 InstalledModel.id
     @Published var pendingDelete: [InstalledModel] = []
     @Published var confirmDelete = false
+    /// 回收无主数据块的二次确认（原来是无确认直接 removeItem）
+    @Published var confirmReclaim = false
     @Published var searchModel = ""
     @Published var sortBy: ModelSort = .size
 
@@ -1563,7 +1572,7 @@ final class AppState: ObservableObject {
         if panel.runModal() == .OK { loadGGUF(paths: panel.urls.map { $0.path }) }
     }
 
-    func loadGGUF(paths: [String]) {
+    func loadGGUF(paths: [String], autoRegister: Bool = false) {
         guard !paths.isEmpty else { return }
         busy = "解析 GGUF 头部"
         let picked = paths
@@ -1586,11 +1595,22 @@ final class AppState: ObservableObject {
                 }
             }
             DispatchQueue.main.async {
-                self.imports.append(contentsOf: items)
+                // 路径级去重：下载完成会自动入队，用户再手动导入一次时
+                // 不能再生成第二条（否则界面显示两个、合计体积翻倍）。
+                let existing = Set(self.imports.map(\.path))
+                let fresh = items.filter { !existing.contains($0.path) }
+                self.imports.append(contentsOf: fresh)
                 self.busy = nil
-                self.toast = items.isEmpty
-                    ? "未识别出主模型：若这是 mmproj 投影器，请同时选择同目录的主模型"
-                    : "已识别 \(items.count) 个模型"
+                if items.isEmpty {
+                    self.toast = "未识别出主模型：若这是 mmproj 投影器，请同时选择同目录的主模型"
+                } else if fresh.isEmpty {
+                    self.toast = "这些文件已在导入队列里，未重复添加"
+                } else {
+                    self.toast = "已识别 \(fresh.count) 个模型"
+                }
+                if autoRegister && !fresh.isEmpty {
+                    self.register(fresh.map(\.id))
+                }
             }
         }
     }
@@ -1632,43 +1652,107 @@ final class AppState: ObservableObject {
     nonisolated static func assemble(_ info: GGUFInfo, parsed: [String: GGUFInfo], picked: [String]) -> ModelBundle {
         let sib = scanSiblings(of: info.path)
         var projectors = sib.projectors
-        for p in picked where p.lowercased().contains("mmproj") {
+        let userPicked = picked.filter { $0.lowercased().contains("mmproj") }
+        for p in userPicked {
             projectors.removeAll { $0 == p }
             projectors.insert(p, at: 0)
         }
+        if userPicked.isEmpty {
+            // 同目录常有多个模型的 mmproj。旧实现 scanSiblings().sorted() 后取第一个，
+            // 会把 mmproj-Qwen3.8-Flash-Next-BF16 配给 Qwen4 主模型，导致
+            // "mismatch between text model (n_embd = 2048) and mmproj (n_embd = 2560)"，
+            // ollama 加载直接 500。先按文件名公共前缀排序，让同族投影器优先。
+            projectors.sort {
+                projectorScore($0, main: info.fileName) > projectorScore($1, main: info.fileName)
+            }
+        }
+
+        // 硬校验：投影器输出维度必须等于主模型 embedding_length。
+        // 两边都读到值且不相等 → 配上去必然 500，直接跳过；纯文本能力仍可用。
+        // 读不到 projection_dim 的旧式投影器不误杀，交给注册后的试跑验证兜底。
         var pj: GGUFInfo? = nil
-        if let first = projectors.first(where: { FileManager.default.fileExists(atPath: $0) }) {
-            pj = parsed[first] ?? GGUF.parse(path: first)
+        var note: String? = nil
+        for cand in projectors where FileManager.default.fileExists(atPath: cand) {
+            guard let gi = parsed[cand] ?? GGUF.parse(path: cand) else { continue }
+            if info.embeddingLength > 0, gi.projectionDim > 0,
+               gi.projectionDim != info.embeddingLength {
+                note = "已跳过 \((cand as NSString).lastPathComponent)：投影维度 \(gi.projectionDim) ≠ 主模型 \(info.embeddingLength)，配上去会报 500"
+                continue
+            }
+            if userPicked.isEmpty, projectorScore(cand, main: info.fileName) < 5 {
+                // 文件名差异过大且没有用户显式指定：宁可不配，也不能乱配
+                note = "同目录投影器与主模型不像同一族，未自动配对；需要视觉能力请手动指定"
+                continue
+            }
+            pj = gi
+            break
         }
         var b = ModelBundle(main: info, projector: pj, shards: sib.shards)
         b.suspectVision = looksVision(info)
         b.missingProjector = b.suspectVision && pj == nil
+        b.projectorNote = pj == nil ? note : nil
         return b
     }
 
+    nonisolated static func commonPrefix(_ a: String, _ b: String) -> Int {
+        let x = Array(a.lowercased()), y = Array(b.lowercased())
+        var i = 0
+        while i < x.count && i < y.count && x[i] == y[i] { i += 1 }
+        return i
+    }
+
+    /// mmproj 与主模型文件名的公共前缀长度（去掉 mmproj- 前缀、统一小写）。
+    /// 例：Qwen4-35B-A3B-Uncensored-Q8_0 对 Qwen4-35B-A3B-Uncensored-BF16 得 25，
+    ///     对 Qwen3.8-Flash-Next-BF16 只有 4。
+    nonisolated static func projectorScore(_ projectorPath: String, main: String) -> Int {
+        let p = (projectorPath as NSString).lastPathComponent.lowercased()
+            .replacingOccurrences(of: "mmproj-", with: "")
+        return commonPrefix(p, main)
+    }
+
     nonisolated static func assembleProjectorOnly(_ pj: GGUFInfo, parsed: [String: GGUFInfo]) -> ModelBundle {
-        // 反向配对：同目录找非 mmproj 的第一个 gguf 当主模型
+        // 反向配对：同目录找主模型。mtp-*.gguf 是推测解码 draft head，不是主模型，
+        // 旧实现 .sorted().first 既可能把它当主模型，也可能把别族模型配给这个投影器。
         let dir = (pj.path as NSString).deletingLastPathComponent
-        let files = ((try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? [])
-            .filter { $0.lowercased().hasSuffix(".gguf") && !$0.lowercased().contains("mmproj") }
-            .sorted()
-        let mainInfo = files.first.flatMap { parsed[dir + "/" + $0] ?? GGUF.parse(path: dir + "/" + $0) }
-        var b = ModelBundle(main: mainInfo ?? pj, projector: pj, shards: [])
+        let stem = (pj.path as NSString).lastPathComponent.lowercased()
+            .replacingOccurrences(of: "mmproj-", with: "")
+        let candidates = ((try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? [])
+            .filter {
+                let f = $0.lowercased()
+                return f.hasSuffix(".gguf") && !f.contains("mmproj") && !f.hasPrefix("mtp-")
+            }
+            .sorted { commonPrefix($0, stem) > commonPrefix($1, stem) }
+        var mainInfo: GGUFInfo? = nil
+        var note: String? = nil
+        for f in candidates {
+            guard let gi = parsed[dir + "/" + f] ?? GGUF.parse(path: dir + "/" + f) else { continue }
+            if pj.projectionDim > 0, gi.embeddingLength > 0,
+               pj.projectionDim != gi.embeddingLength {
+                note = "已跳过 \(f)：主模型维度 \(gi.embeddingLength) ≠ 投影器 \(pj.projectionDim)"
+                continue
+            }
+            mainInfo = gi
+            break
+        }
+        var b = ModelBundle(main: mainInfo ?? pj, projector: mainInfo == nil ? nil : pj, shards: [])
         b.missingProjector = mainInfo == nil
         b.onlyProjectorSelected = mainInfo == nil
+        b.projectorNote = mainInfo == nil ? note : nil
         return b
     }
 
     // MARK: - 导入队列
 
-    func renameImport(path: String, to name: String) {
-        guard let i = imports.firstIndex(where: { $0.id == path }) else { return }
+    func renameImport(id: String, to name: String) {
+        guard let i = imports.firstIndex(where: { $0.id == id }) else { return }
         imports[i].name = name
         if case .failed = imports[i].status { imports[i].status = .idle }
     }
 
-    func removeImport(path: String) {
-        imports.removeAll { $0.id == path }
+    func removeImport(id: String) {
+        // id 是实例级 UUID：只移除这一项。旧实现用文件路径当 id，
+        // 重复登记时 removeAll 会把两条一起删掉。
+        imports.removeAll { $0.id == id }
     }
 
     func clearImports() {
@@ -1817,37 +1901,60 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// 回收孤儿 blob：删除没有被任何模型引用的数据块，释放磁盘。
-    /// 只删 `disk.orphanBlobs` 里的 path，逐个删除并统计释放的空间。
+    /// 有模型缺数据层时，manifest 引用关系不完整，「孤儿」判定就不可信。
+    /// Ollama 自己遇到这种状态也会 "corrupt manifests detected, skipping prune"，
+    /// 本应用必须同样停手，否则会把仍被引用的权重当垃圾删掉。
+    /// 引用关系不可信就禁用回收。三种情况任一成立：
+    /// 1) 有 manifest 声明的数据层找不到 blob；
+    /// 2) 一个 manifest 都没读到却报出一堆「无主」blob（扫描失败最危险）；
+    /// 3) `ollama list` 里的模型数比能读到的 manifest 多（清单没读全）。
+    /// 宁可保守禁用，也不能把正在用的权重当垃圾。
+    var hasBrokenManifest: Bool {
+        if disk.manifests.isEmpty { return !disk.orphanBlobs.isEmpty }
+        if disk.manifests.contains(where: { !$0.missing.isEmpty }) { return true }
+        if installed.count > disk.manifests.count { return true }
+        return false
+    }
+
+    /// 回收入口只做检查 + 弹二次确认，绝不直接删。
     func reclaimOrphans() {
         let blobs = disk.orphanBlobs
         guard !blobs.isEmpty else {
             toast = "没有可回收的无主数据块"
             return
         }
-        busy = "回收孤儿数据块"
+        guard !hasBrokenManifest else {
+            toast = "引用关系不完整，已禁止回收：模型清单没读全或有缺层，此时「无主」判定不可信"
+            return
+        }
+        confirmReclaim = true
+    }
+
+    /// 确认后执行：移入废纸篓（可恢复），不再用 removeItem 直接抹掉。
+    func performReclaim() {
+        let blobs = disk.orphanBlobs
+        guard !blobs.isEmpty, !hasBrokenManifest else { return }
+        busy = "移入废纸篓"
         DispatchQueue.global(qos: .utility).async {
             var freed: Double = 0
-            var deleted = 0
+            var moved = 0
             for b in blobs {
-                if FileManager.default.fileExists(atPath: b.path) {
-                    do {
-                        try FileManager.default.removeItem(atPath: b.path)
-                        freed += b.sizeGB
-                        deleted += 1
-                    } catch {
-                        // 单个失败不中断，继续删其余
-                    }
+                let url = URL(fileURLWithPath: b.path)
+                guard FileManager.default.fileExists(atPath: b.path) else { continue }
+                do {
+                    try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+                    freed += b.sizeGB
+                    moved += 1
+                } catch {
+                    // 单个失败不中断；绝不退回直接删除
                 }
             }
             DispatchQueue.main.async {
                 self.busy = nil
-                if deleted > 0 {
-                    self.toast = String(format: "已回收 %d 个数据块，释放 %.1f GB", deleted, freed)
-                } else {
-                    self.toast = "没有删除任何数据块"
-                }
-                self.scanDisk()   // 重新扫描，刷新可回收量
+                self.toast = moved > 0
+                    ? String(format: "已将 %d 个数据块移入废纸篓，释放 %.1f GB（可从废纸篓恢复）", moved, freed)
+                    : "没有移动任何数据块"
+                self.scanDisk()
             }
         }
     }
@@ -1869,37 +1976,40 @@ final class AppState: ObservableObject {
         disk.manifests.first { $0.name == name }
     }
 
-    /// 判断一个模型的能力类型。优先用 Ollama 返回的 capabilities（准确）；
-    /// 当 capabilities 缺失（GGUF 手动导入的模型常这样）时，从模型名/family 兜底推断。
+    /// 判断一个模型的能力类型：capabilities → manifest 里的 projector 层 → 名字猜测。
+    /// 关键原则：只要有 manifest，就以「层」为准，不再拿名字/family 猜。
     func modelKind(_ name: String) -> ModelKind {
         let man = manifest(name)
         let caps = man?.capabilities ?? []
         let low = name.lowercased()
-        let fam = (man?.family ?? "").lowercased()
 
         // 1. 显式 capabilities 优先
         if caps.contains("embedding") && !caps.contains("completion") {
             return .embed
         }
+        // 2. manifest 里有 projector / vision 层 = 能看图的硬证据。
+        //    Modelfile 从本地 GGUF 建的注册，config blob 常不写 capabilities，
+        //    只看名字会把 Qwen4 这种带正确投影器的注册误标成「文本」，
+        //    而名字里恰好带 -vision 的另一个注册却显绿色，自相矛盾。
+        if man?.hasProjectorLayer == true { return .vision }
         if caps.contains("vision") { return .vision }
         if caps.contains("completion") { return .text }
 
-        // 2. 兜底：从名字/family 推断
-        // 嵌入模型关键词
-        let embedHints = ["embed", "bge-", "nomic-", "-e5", "gte-", "mxbai", "stella"]
-        if embedHints.contains(where: { low.contains($0) }) { return .embed }
-
-        // 多模态（看图）关键词
-        let visionHints = ["-vl", "vl-", "vision", "llava", "mllama", "pixtral",
-                           "internvl", "minicpm-v", "gemma3", "mmproj", "qwen2.5-omni", "molmo"]
-        if visionHints.contains(where: { low.contains($0) }) || fam.contains("vl") {
-            return .vision
+        // 3. 只有完全找不到 manifest 时才用名字猜。
+        //    model_family=qwen3vl 只说明架构族，不代表这个注册真的挂了投影器：
+        //    mindchan-4b-gguf 的 family 是 qwen3vl 但 manifest 没有 projector 层，
+        //    旧逻辑 fam.contains("vl") 会把它误标成多模态。
+        if man == nil {
+            let embedHints = ["embed", "bge-", "nomic-", "-e5", "gte-", "mxbai", "stella"]
+            if embedHints.contains(where: { low.contains($0) }) { return .embed }
+            let visionHints = ["-vl", "vl-", "vision", "llava", "mllama", "pixtral",
+                               "internvl", "minicpm-v", "gemma3", "mmproj", "qwen2.5-omni", "molmo"]
+            if visionHints.contains(where: { low.contains($0) }) { return .vision }
+            return .unknown
         }
 
-        // 3. 有 manifest 但没识别出任何能力 → 视为纯文本（能对话是默认假设）
-        if man != nil { return .text }
-
-        return .unknown
+        // 4. 有 manifest、没有投影器层、capabilities 也没写 → 纯文本（能对话是默认假设）
+        return .text
     }
 
     /// 模型选择列表里带能力类型的显示名，例如「多模态 · qwen3-vl-4b-ms」。
