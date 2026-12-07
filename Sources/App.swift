@@ -1809,6 +1809,25 @@ final class AppState: ObservableObject {
         imports[i].status = st
     }
 
+    /// 生成 Modelfile 文本。注册与「自动降级重建」共用同一份逻辑，避免两处漂移。
+    nonisolated static func modelfile(for b: ModelBundle, includeProjector: Bool) -> String {
+        // 分片 GGUF：Ollama 不会按命名自动加载分片，必须在 Modelfile 里逐片写 FROM。
+        // （单 FROM 指向第一片会报 "invalid split GGUF: has 1 shards, expected N"）
+        let fromPaths: [String]
+        if b.main.splitCount > 1 && b.shards.count >= b.main.splitCount {
+            fromPaths = b.shards          // 已按分片序号升序
+        } else {
+            fromPaths = [b.main.path]
+        }
+        // 上下文：不超过模型原生长度，也不超过 32K（再大对多数机器是负担）
+        let nativeCtx = b.main.contextLength
+        let ctx = nativeCtx > 0 ? min(nativeCtx, 32768) : 8192
+        var text = fromPaths.map { "FROM \($0)\n" }.joined()
+        if includeProjector, let pj = b.projector { text += "FROM \(pj.path)\n" }
+        text += "PARAMETER num_ctx \(ctx)\nPARAMETER temperature 0.8\n"
+        return text
+    }
+
     private func runRegister(_ path: String, done: @escaping () -> Void) {
         guard let item = imports.first(where: { $0.id == path }) else { done(); return }
         if let why = Self.blockReason(item, ollamaReady: ollamaPath != nil) {
@@ -1820,26 +1839,9 @@ final class AppState: ObservableObject {
         let b = item.bundle
         let name = item.name
 
-        // 分片 GGUF：Ollama 不会按命名自动加载分片，必须在 Modelfile 里逐片写 FROM。
-        // （单 FROM 指向第一片会报 "invalid split GGUF: has 1 shards, expected N"）
-        var fromPaths: [String] = []
-        if b.main.splitCount > 1 && b.shards.count >= b.main.splitCount {
-            // shards 已按分片序号升序排好，直接逐片 FROM
-            fromPaths = b.shards
-        } else {
-            fromPaths = [b.main.path]
-        }
-
-        // 上下文：不超过模型原生长度，也不超过 32K（再大对多数机器是负担）
-        let nativeCtx = b.main.contextLength
-        let ctx = nativeCtx > 0 ? min(nativeCtx, 32768) : 8192
-
-        var modelfile = fromPaths.map { "FROM \($0)\n" }.joined()
-        if let pj = b.projector { modelfile += "FROM \(pj.path)\n" }
-        modelfile += "PARAMETER num_ctx \(ctx)\nPARAMETER temperature 0.8\n"
-
+        let text = Self.modelfile(for: b, includeProjector: true)
         let tmp = NSTemporaryDirectory() + "mindmodel-\(UUID().uuidString).Modelfile"
-        try? modelfile.write(toFile: tmp, atomically: true, encoding: .utf8)
+        try? text.write(toFile: tmp, atomically: true, encoding: .utf8)
 
         setStatus(path, .running)
         busy = "注册 \(name)"
@@ -1856,12 +1858,126 @@ final class AppState: ObservableObject {
                 if r.code == 0 {
                     self.setStatus(path, .ok(name))
                     self.log += "\n[完成] ollama run \(name)\n"
+                    self.refreshInstalled()
+                    self.scanDisk()
+                    // 注册成功 ≠ 能用：投影器不匹配要到加载时才 500。
+                    // 立刻试跑一次，不行就自动去掉投影器重建成纯文本。
+                    self.probeModel(name, bundle: b)
                 } else {
                     self.setStatus(path, .failed(Self.shortReason(r.text, code: r.code)))
+                    self.refreshInstalled()
+                    self.scanDisk()
                 }
-                self.refreshInstalled()
-                self.scanDisk()
                 done()
+            }
+        }
+    }
+
+    // MARK: - 注册后试跑（注册成功不等于可用）
+
+    @Published var verifyNote: [String: String] = [:]   // 模型名 → 试跑结果
+    @Published var verifying = Set<String>()            // 正在试跑的模型名
+
+    /// 用最小推理（num_predict=4）验证注册是否真的能跑。
+    /// keep_alive=0：验证完立刻卸载，不把 55 GB 权重一直压在内存里。
+    /// 命中投影器不匹配且手上有 bundle 时，自动去掉投影器重建纯文本版并复验。
+    func probeModel(_ name: String, bundle: ModelBundle? = nil, attempt: Int = 1) {
+        guard !name.isEmpty else { return }
+        guard let url = URL(string: "http://127.0.0.1:11434/api/generate") else { return }
+        verifying.insert(name)
+        verifyNote[name] = "正在试跑…"
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.timeoutInterval = 600
+        let body: [String: Any] = [
+            "model": name,
+            "prompt": "ping",
+            "stream": false,
+            "options": ["num_predict": 4, "temperature": 0],
+            "keep_alive": 0,
+        ]
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+
+        URLSession.shared.dataTask(with: req) { [weak self] data, resp, err in
+            guard let self else { return }
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+            let d = data ?? Data()
+            let raw = String(data: d, encoding: .utf8) ?? ""
+            let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any]
+            let apiErr = obj?["error"] as? String ?? ""
+            DispatchQueue.main.async {
+                if code == 200, apiErr.isEmpty, obj?["response"] != nil {
+                    let ec = (obj?["eval_count"] as? NSNumber)?.doubleValue ?? 0
+                    let ed = (obj?["eval_duration"] as? NSNumber)?.doubleValue ?? 0
+                    let tps = (ec > 0 && ed > 0) ? ec / (ed / 1_000_000_000) : 0
+                    self.verifyNote[name] = tps > 0
+                        ? String(format: "✓ 试跑可用 · %.0f tok/s", tps)
+                        : "✓ 试跑可用"
+                    self.verifying.remove(name)
+                    self.log += "\n[试跑] \(name) 返回正常"
+                    if tps > 0 {
+                        self.log += String(format: "，%.1f tok/s", tps)
+                        self.benchRecords[name] = BenchRecord(model: name, tps: tps, prefill: 0,
+                                                              tokens: Int(ec), at: Date(),
+                                                              note: "注册后试跑")
+                    }
+                    self.log += "\n"
+                    print("MM_PROBE_RESULT \(name) OK \(self.verifyNote[name] ?? "")")
+                    self.probeExitIfRequested()
+                    return
+                }
+                let bad = (apiErr + " " + raw).lowercased()
+                let mismatch = bad.contains("mismatch") || bad.contains("mmproj") || bad.contains("n_embd")
+                if mismatch, attempt == 1, let b = bundle, b.projector != nil {
+                    self.log += "\n[试跑] 投影器与主模型不匹配，自动去掉投影器重建纯文本版…\n"
+                    self.rebuildPlain(name: name, bundle: b)
+                    return
+                }
+                let why = apiErr.isEmpty ? Self.shortReason(raw, code: Int32(code)) : apiErr
+                self.verifyNote[name] = "✗ 试跑失败：\(why)"
+                self.verifying.remove(name)
+                print("MM_PROBE_RESULT \(name) FAIL \(why)")
+                self.probeExitIfRequested()
+                self.log += "\n[试跑失败] HTTP \(code)\n\(raw.prefix(500))\n"
+                if err != nil, code < 0 {
+                    self.log += "（连不上 Ollama：\(err?.localizedDescription ?? "")）\n"
+                }
+            }
+        }.resume()
+    }
+
+    /// 无人值守验证用：MM_PROBE_EXIT=1 时，试跑一有结论就退出进程，
+    /// 让命令行能直接拿到 MM_PROBE_RESULT 而不必去 kill GUI。
+    private func probeExitIfRequested() {
+        guard ProcessInfo.processInfo.environment["MM_PROBE_EXIT"] == "1" else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+            fflush(stdout)
+            exit(0)
+        }
+    }
+
+    /// 去掉投影器重新注册，再试跑一次。只改 manifest，不删任何权重文件。
+    private func rebuildPlain(name: String, bundle: ModelBundle) {
+        guard let exe = ollamaPath else { verifying.remove(name); return }
+        let text = Self.modelfile(for: bundle, includeProjector: false)
+        let tmp = NSTemporaryDirectory() + "mindmodel-plain-\(UUID().uuidString).Modelfile"
+        try? text.write(toFile: tmp, atomically: true, encoding: .utf8)
+        verifyNote[name] = "投影器不兼容，正在回退纯文本…"
+        DispatchQueue.global(qos: .userInitiated).async {
+            let r = Sh.exec(exe, ["create", name, "-f", tmp])
+            try? FileManager.default.removeItem(atPath: tmp)
+            DispatchQueue.main.async {
+                self.log += r.text
+                if r.code == 0 {
+                    self.log += "\n[试跑] 已重建为纯文本注册，重新验证…\n"
+                    self.refreshInstalled()
+                    self.scanDisk()
+                    self.probeModel(name, bundle: nil, attempt: 2)
+                } else {
+                    self.verifyNote[name] = "✗ 自动回退失败：\(Self.shortReason(r.text, code: r.code))"
+                    self.verifying.remove(name)
+                }
             }
         }
     }
@@ -2130,14 +2246,52 @@ final class AppState: ObservableObject {
         panel.allowedContentTypes = [.png, .jpeg, .heic, .webP]
         panel.message = "选图片发给视觉模型（纯文本模型会忽略）"
         guard panel.runModal() == .OK else { return }
+        var datas: [Data] = []
         for u in panel.urls {
-            guard let d = try? Data(contentsOf: u) else { continue }
-            if d.count > 8 * 1024 * 1024 {
-                toast = "\(u.lastPathComponent) 超过 8 MB，先压一下再发"
-                continue
-            }
-            pendingImages.append(d.base64EncodedString())
+            if let d = try? Data(contentsOf: u) { datas.append(d) }
         }
+        addImageData(datas)
+    }
+
+    /// 带图提问的统一入口：文件选择、剪贴板、拖拽都走这里。
+    /// 一律转成 PNG base64 —— Ollama 只认 png/jpeg，剪贴板常给 TIFF、
+    /// 文件可能是 HEIC/WebP，直接塞原始字节会 400。
+    func addImageData(_ list: [Data]) {
+        var added = 0
+        var tooBig = 0
+        for d in list {
+            let png: Data
+            if let img = NSImage(data: d), let t = img.tiffRepresentation,
+               let rep = NSBitmapImageRep(data: t),
+               let p = rep.representation(using: .png, properties: [:]) {
+                png = p
+            } else {
+                png = d
+            }
+            if png.count > 8 * 1024 * 1024 { tooBig += 1; continue }
+            pendingImages.append(png.base64EncodedString())
+            added += 1
+        }
+        if added > 0 {
+            toast = "已添加 \(added) 张图（共 \(pendingImages.count) 张）"
+        } else if tooBig > 0 {
+            toast = "\(tooBig) 张图超过 8 MB，先压一下再发"
+        }
+    }
+
+    /// 从剪贴板取图（截图后 ⌘C、右键复制图片都走这里）。
+    func pasteImages() {
+        let pb = NSPasteboard.general
+        if let d = pb.data(forType: .png) ?? pb.data(forType: .tiff) {
+            addImageData([d])
+            return
+        }
+        if let s = pb.string(forType: .fileURL), let u = URL(string: s),
+           let d = try? Data(contentsOf: u) {
+            addImageData([d])
+            return
+        }
+        toast = "剪贴板里没有图片"
     }
 
     func stopChat() {
@@ -2157,6 +2311,15 @@ final class AppState: ObservableObject {
         guard !text.isEmpty || !pendingImages.isEmpty else { return }
         guard !chatModel.isEmpty else { chatError = "先选一个模型"; return }
         guard !chatBusy else { return }
+        // 带图却选了纯文本模型时明确拦住，不再静默忽略图片：
+        // 否则用户会以为「这个多模态模型看不懂图」，实际是图根本没进去。
+        if !pendingImages.isEmpty {
+            let kind = modelKind(chatModel)
+            if kind == .text || kind == .embed {
+                chatError = "当前模型「\(chatModel)」是\(kind.label)模型（manifest 里没有投影器层），图片不会被理解。请换成标「多模态」的模型。"
+                return
+            }
+        }
 
         chat.append(ChatMsg(role: "user", text: text, images: pendingImages))
         let imgCount = pendingImages.count
@@ -2762,6 +2925,13 @@ struct MindModelApp: App {
                        let url = URL(string: u) {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
                             state.fetchDirect(url: url, saveName: name)
+                        }
+                    }
+                    // 无人值守试跑：MM_PROBE=<模型名> 启动后自动验证一次并打印结果。
+                    // 用于在终端复现「注册成功但加载 500」这类问题，不必手点界面。
+                    if let p = ProcessInfo.processInfo.environment["MM_PROBE"], !p.isEmpty {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
+                            state.probeModel(p)
                         }
                     }
                     // 自动化视觉回归：MM_SNAPSHOT=<path> 时把当前界面离屏渲染成 PNG 后退出。

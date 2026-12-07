@@ -467,6 +467,17 @@ enum ModelAudit {
         return NSHomeDirectory() + "/.ollama/models"
     }
 
+    /// 文件实际占用的磁盘字节（稀疏文件按已分配块算）。
+    /// 取不到 totalFileAllocatedSize 时退回名义大小，至少不会把体积算成 0。
+    static func allocatedBytes(_ path: String, fallback: Int64) -> Int64 {
+        let u = URL(fileURLWithPath: path)
+        if let v = try? u.resourceValues(forKeys: [.totalFileAllocatedSizeKey]),
+           let n = v.totalFileAllocatedSize, n > 0 {
+            return Int64(n)
+        }
+        return fallback
+    }
+
     static func scan() -> DiskScan {
         var d = DiskScan()
         let fm = FileManager.default
@@ -479,15 +490,20 @@ enum ModelAudit {
         d.rootExists = true
 
         // 1) blobs：sha256-<hex> → digest
+        // 体积按「实际分配」算，不按名义大小：Ollama 中断下载留下的 -partial 分片
+        // 是稀疏文件，本机 44 个名义 42.52 GB，实际只占 266 MB。用名义值会让
+        // 「可回收」虚报上百倍，用户以为删完能腾出 42 GB。
         var blobs: [String: (Int64, String)] = [:]
         if let en = fm.enumerator(atPath: broot) {
             for case let rel as String in en {
                 let full = broot + "/" + rel
-                guard let attr = try? fm.attributesOfItem(atPath: full),
+                guard fm.fileExists(atPath: full),
+                      let attr = try? fm.attributesOfItem(atPath: full),
                       let sz = attr[.size] as? NSNumber else { continue }
+                let alloc = Self.allocatedBytes(full, fallback: sz.int64Value)
                 let digest = rel.replacingOccurrences(of: "sha256-", with: "sha256:")
-                blobs[digest] = (sz.int64Value, full)
-                d.blobTotalGB += sz.doubleValue / 1_000_000_000.0
+                blobs[digest] = (alloc, full)
+                d.blobTotalGB += Double(alloc) / 1_000_000_000.0
             }
         }
 

@@ -1409,6 +1409,12 @@ struct InstalledView: View {
                     }
                     Text(subtitle(m, man))
                         .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                    // 注册后自动试跑的结果：注册成功不等于加载得起来
+                    if let note = s.verifyNote[m.name] {
+                        Text(note).font(.system(size: 11)).lineLimit(1)
+                            .foregroundStyle(note.hasPrefix("✓") ? T.good
+                                             : (note.hasPrefix("✗") ? T.bad : .secondary))
+                    }
                 }
                 Spacer(minLength: 8)
 
@@ -2691,6 +2697,46 @@ struct DropGGUF: ViewModifier {
     }
 }
 
+/// 把图片拖到对话输入框上即可加图。文件走 URL 读取，浏览器/截图直接拖的
+/// 走 image 数据；统一交给 AppState 转 PNG。截图模式不挂，避免离屏渲染出黄块。
+struct DropImages: ViewModifier {
+    let enabled: Bool
+    let onData: ([Data]) -> Void
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content.onDrop(of: [.fileURL, .image], isTargeted: nil) { providers in
+                let g = DispatchGroup()
+                let lock = NSLock()
+                var out: [Data] = []
+                for p in providers {
+                    if p.canLoadObject(ofClass: URL.self) {
+                        g.enter()
+                        _ = p.loadObject(ofClass: URL.self) { url, _ in
+                            if let u = url, let d = try? Data(contentsOf: u) {
+                                lock.lock(); out.append(d); lock.unlock()
+                            }
+                            g.leave()
+                        }
+                    } else if p.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+                        g.enter()
+                        p.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { d, _ in
+                            if let d {
+                                lock.lock(); out.append(d); lock.unlock()
+                            }
+                            g.leave()
+                        }
+                    }
+                }
+                g.notify(queue: .main) { if !out.isEmpty { onData(out) } }
+                return true
+            }
+        } else {
+            content
+        }
+    }
+}
+
 struct GGUFView: View {
     @EnvironmentObject var s: AppState
 
@@ -2837,6 +2883,14 @@ struct BundleCard: View {
                     metaKV("架构", m.arch)
                 }
 
+                // 注册后自动试跑的结果（注册成功 ≠ 加载得起来）
+                if let note = s.verifyNote[item.name] {
+                    Text(note).font(.system(size: 12))
+                        .foregroundStyle(note.hasPrefix("✓") ? T.good
+                                         : (note.hasPrefix("✗") ? T.bad : .secondary))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
                 if let why = blocked {
                     Text(why).font(.system(size: 12)).foregroundStyle(T.bad)
                         .fixedSize(horizontal: false, vertical: true)
@@ -2927,6 +2981,14 @@ struct ChatView: View {
                     }
                     .labelsHidden().frame(width: 260).controlSize(.small)
 
+                    // 选模型时就能看到它能不能看图，不必等发了图才发现
+                    if !s.chatModel.isEmpty {
+                        let k = s.modelKind(s.chatModel)
+                        if k != .unknown {
+                            Badge(text: k.label, color: k == .vision ? T.good : (k == .embed ? .secondary : T.accent))
+                        }
+                    }
+
                     Picker("", selection: $s.chatCtx) {
                         ForEach([4096, 8192, 16384, 32768], id: \.self) { v in
                             Text("\(v / 1024)K 上下文").tag(v)
@@ -3008,7 +3070,7 @@ struct ChatView: View {
                     if s.snapshot {
                         // 离屏渲染画不了输入控件，换成等高的静态提示
                         HStack {
-                            Text(s.chatInput.isEmpty ? "输入内容，⌘↩ 发送" : s.chatInput)
+                            Text(s.chatInput.isEmpty ? "输入内容，⌘↩ 发送；可拖入图片或用「粘贴」" : s.chatInput)
                                 .font(.system(size: 14))
                                 .foregroundStyle(s.chatInput.isEmpty ? Color.secondary : .primary)
                             Spacer(minLength: 0)
@@ -3016,7 +3078,7 @@ struct ChatView: View {
                         .padding(.vertical, 4)
                         .frame(height: 26, alignment: .top)
                     } else {
-                        TextField("输入内容，⌘↩ 发送", text: $s.chatInput, axis: .vertical)
+                        TextField("输入内容，⌘↩ 发送；可拖入图片或用「粘贴」", text: $s.chatInput, axis: .vertical)
                             .textFieldStyle(.plain)
                             .font(.system(size: 14))
                             .lineLimit(1...4)
@@ -3030,7 +3092,20 @@ struct ChatView: View {
                             Label("图片", systemImage: "photo").font(.system(size: 12))
                         }
                         .buttonStyle(.bordered).controlSize(.small)
-                        .help("发给视觉模型；纯文本模型会忽略图片")
+                        .help("从文件选图（PNG/JPEG/HEIC/WebP）")
+
+                        Button {
+                            s.pasteImages()
+                        } label: {
+                            Label("粘贴", systemImage: "doc.on.clipboard").font(.system(size: 12))
+                        }
+                        .buttonStyle(.bordered).controlSize(.small)
+                        .help("把剪贴板里的截图或图片加进来（⌘C 之后点这里）")
+
+                        if !s.pendingImages.isEmpty, s.modelKind(s.chatModel) == .text {
+                            Text("当前模型是纯文本，图片不会被理解")
+                                .font(.system(size: 11)).foregroundStyle(T.bad)
+                        }
 
                         Spacer()
                         Text("本地推理，内容不出本机").font(.system(size: 11)).foregroundStyle(.secondary)
@@ -3043,8 +3118,14 @@ struct ChatView: View {
                     }
                 }
             }
+            // 直接把图片文件拖到输入框上也能加图（截图模式不挂，避免离屏渲染出黄块）
+            .modifier(DropImages(enabled: !s.snapshot) { list in
+                s.addImageData(list)
+            })
         }
         .onAppear {
+            // 没扫过盘就拿不到 manifest，能力徽章会退化成「未知」
+            if s.disk.scannedAt == nil { s.scanDisk() }
             if s.chatModel.isEmpty { s.chatModel = s.chatModels.first?.name ?? "" }
         }
     }
