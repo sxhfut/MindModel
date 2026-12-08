@@ -23,7 +23,10 @@ struct ImageGenView: View {
                 outputPanel
             }
         }
-        .onAppear { st.refreshRuntime() }
+        .onAppear {
+            st.refreshRuntime()
+            st.seedDefaultsIfNeeded()
+        }
     }
 
     // MARK: 运行时

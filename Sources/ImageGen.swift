@@ -697,6 +697,18 @@ final class ImageGenState: ObservableObject {
     @Published var runtimePath: String? = ImgRuntime.binaryPath()
     @Published var runtimeVersion: String? = nil
 
+    /// 启动时必须按默认选中项灌一次族默认值。否则界面上「采样」会停在 ImgOptions 的
+    /// 出厂值 euler，而族默认已是 dpm++2m——参数面板显示的值就是实际会用的值，
+    /// 两者不一致等于在骗人（实测 euler 比 dpm++2m 细节低 45%）。
+    /// 不用 `init()` 而是惰性灌入：显式 `init()` 会与编译器为全默认属性合成的默认
+    /// 初始化器撞在一起，报 ambiguous use of 'init()'。
+    private var defaultsSeeded = false
+    func seedDefaultsIfNeeded() {
+        guard !defaultsSeeded else { return }
+        defaultsSeeded = true
+        adoptDefaults(for: selected)
+    }
+
     // 清单与选择
     @Published var selectedID: String = "moss-base-q4"
     /// 组件 id -> 0..1 下载进度（nil 表示未在下载）
