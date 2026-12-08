@@ -603,8 +603,10 @@ enum ImgRuntime {
     }
 
     /// 组件在本地应有的路径。普通组件平坦放在族目录下，避免 sd-cli 相对路径踩坑；
-    /// LoRA 单独放进 loras/ 子目录——sd.cpp 的 --lora-model-dir 是「加载该目录下全部 LoRA」的
-    /// 语义，混在权重目录里会把编码器也当 LoRA 去读。
+    /// LoRA 单独放进 loras/ 子目录。注意 `--lora-model-dir` **只是「解析相对路径的基准目录」**，
+    /// 并不会自动加载目录下的所有 LoRA（实测：只给 --lora-model-dir 而不写 `<lora:名:权重>`，
+    /// 日志里一行 LoRA 都没有）。之所以仍要单独放子目录，是为了让提示词里的名字与文件名
+    /// 一一对应，不跟编码器/VAE 混在一起。
     static func localURL(_ c: ImgComponent, model: ImgModel) -> URL {
         if c.role == .lora {
             let d = modelDir(model).appendingPathComponent("loras", isDirectory: true)
@@ -1072,7 +1074,8 @@ final class ImageGenState: ObservableObject {
             a += [flag, ImgRuntime.localURL(c, model: m).path]
         }
         if m.runtimeLora != nil {
-            // LoRA 是目录语义（--lora-model-dir 会加载目录下全部 LoRA），不接受单文件路径。
+            // --lora-model-dir 只给「解析基准目录」，真正的加载由提示词里的 <lora:名:权重> 触发，
+            // 两者缺一不生效。这里传目录，触发词由 loraTrigger 注入。
             a += ["--lora-model-dir", ImgRuntime.modelDir(m).appendingPathComponent("loras").path]
         }
         var text = prompt.isEmpty ? "a photo of a red apple on a wooden table" : prompt
