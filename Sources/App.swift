@@ -296,7 +296,33 @@ final class AppState: ObservableObject {
     @Published var chatError: String?
     @Published var chatCtx = 8192
     @Published var pendingImages: [String] = []
+    /// 思考通道的内容。思考型模型前几秒全在这里，界面要显示出来，
+    /// 否则看起来像「点了没反应」。
+    @Published var chatThinking = ""
     private var chatTask: Task<Void, Never>?
+
+    // 推理后端（只覆盖文本这条线）
+    //
+    // 范围说明：生图与改图跑在 sd-cli 上，oMLX / Ollama 都不提供扩散模型，
+    // 那条线保持自立，不在这里。这里解决的是「对话、智能体、实测」不要把
+    // 11434 焊死在代码里——换个 OpenAI 兼容服务器就能用。
+    @Published var backends: [BackendEndpoint] = [] {
+        didSet { saveBackends() }
+    }
+    @Published var activeBackendID = "" {
+        didSet { UserDefaults.standard.set(activeBackendID, forKey: "mm.activeBackend") }
+    }
+    /// 端点 id → 最近一次健康探测的结果
+    @Published var backendHealth: [String: String] = [:]
+
+    var activeBackend: LLMBackend {
+        let e = backends.first { $0.id == activeBackendID } ?? backends.first ?? .ollama
+        return LLMBackend(e)
+    }
+
+    var activeBackendLabel: String {
+        backends.first { $0.id == activeBackendID }?.label ?? "Ollama"
+    }
 
     // 智能体（工具调用）
     @Published var agentModel = ""
@@ -330,6 +356,7 @@ final class AppState: ObservableObject {
         }
         loadBench()
         loadLctx()
+        loadBackends()
         refreshResumeRecords()
         refreshDownloadHistory()
         downloadSegments = UserDefaults.standard.integer(forKey: "mm.segments") == 0
@@ -599,6 +626,103 @@ final class AppState: ObservableObject {
         guard let data = UserDefaults.standard.data(forKey: Self.lctxKey),
               let list = try? JSONDecoder().decode([LctxRecord].self, from: data) else { return }
         lctxRecords = Dictionary(uniqueKeysWithValues: list.map { ($0.model, $0) })
+    }
+
+    // MARK: - 推理后端持久化
+
+    private static let backendKey = "mm.backends"
+
+    /// 首次启动时用探测到的端点做种子；之后完全以用户选择为准，
+    /// 不再每次覆盖（否则用户手动改的端口会被「自动发现」冲掉）。
+    private func loadBackends() {
+        if let data = UserDefaults.standard.data(forKey: Self.backendKey),
+           let list = try? JSONDecoder().decode([BackendEndpoint].self, from: data),
+           !list.isEmpty {
+            backends = list
+        } else {
+            let found = BackendRegistry.discover()
+            backends = found.isEmpty ? [.ollama] : found
+        }
+        let saved = UserDefaults.standard.string(forKey: "mm.activeBackend") ?? ""
+        if backends.contains(where: { $0.id == saved }) {
+            activeBackendID = saved
+        } else {
+            activeBackendID = backends.first?.id ?? ""
+        }
+        // 启动就探一次，否则卡片会一直停在「未探测」，
+        // 而「连不上」和「没探过」在界面上长得一样。
+        probeBackends()
+    }
+
+    private func saveBackends() {
+        guard let data = try? JSONEncoder().encode(backends) else { return }
+        UserDefaults.standard.set(data, forKey: Self.backendKey)
+    }
+
+    /// 探测所有端点的健康状态。连不上 / 401 / 路径错要能区分开——
+    /// 这三种在界面上是完全不同的处置方式。
+    func probeBackends() {
+        let list = backends
+        for e in list { backendHealth[e.id] = "探测中…" }
+        Task {
+            for e in list {
+                let h = await LLMBackend(e).health()
+                await MainActor.run {
+                    self.backendHealth[e.id] = (h.ok ? "✓ " : "✗ ") + h.detail
+                }
+            }
+        }
+    }
+
+    /// 拉一次远端模型清单，合并进「已装」列表（仅 OpenAI 兼容端点需要：
+    /// 那些模型不在 Ollama 的 manifests 里）。
+    @Published var remoteModels: [String: [String]] = [:]
+
+    func refreshRemoteModels(_ e: BackendEndpoint) {
+        Task {
+            do {
+                let ms = try await LLMBackend(e).listModels()
+                await MainActor.run { self.remoteModels[e.id] = ms.map(\.id) }
+            } catch {
+                await MainActor.run { self.backendHealth[e.id] = "✗ \(error.localizedDescription)" }
+            }
+        }
+    }
+
+    /// 新增一个 OpenAI 兼容端点。优先用 oMLX 配置里的真实端口与 key；
+    /// 没有就落到 8080（常见默认），让用户自己改。
+    func addOpenAIEndpoint() {
+        let base = BackendRegistry.omlxFromSettings()
+        var n = 1
+        var id = "openai-\(n)"
+        while backends.contains(where: { $0.id == id }) { n += 1; id = "openai-\(n)" }
+        let e = BackendEndpoint(
+            id: id, label: "OpenAI 兼容 \(n)", kind: .openAICompat,
+            baseURL: base?.baseURL ?? "http://127.0.0.1:\(BackendRegistry.suggestFreePort())",
+            apiKey: base?.apiKey ?? "",
+            note: base != nil ? "端口与 key 取自 ~/.omlx/settings.json" : "手填")
+        backends.append(e)
+        activeBackendID = id
+        probeBackends()
+        refreshRemoteModels(e)
+    }
+
+    func removeBackend(_ id: String) {
+        backends.removeAll { $0.id == id }
+        if activeBackendID == id { activeBackendID = backends.first?.id ?? "" }
+    }
+
+    /// 改端点字段（端口 / key / 名称）。改完立刻重新探测，避免界面显示旧状态。
+    func updateBackend(_ id: String, mutate: (inout BackendEndpoint) -> Void) {
+        guard let i = backends.firstIndex(where: { $0.id == id }) else { return }
+        var e = backends[i]
+        mutate(&e)
+        backends[i] = e
+        backendHealth[id] = "探测中…"
+        Task {
+            let h = await LLMBackend(e).health()
+            await MainActor.run { self.backendHealth[id] = (h.ok ? "✓ " : "✗ ") + h.detail }
+        }
     }
 
     func need(_ m: LocalModel, ctx: Int? = nil) -> Double { advisor.need(m, ctx: ctx) }
@@ -1902,68 +2026,62 @@ final class AppState: ObservableObject {
     /// 命中投影器不匹配且手上有 bundle 时，自动去掉投影器重建纯文本版并复验。
     func probeModel(_ name: String, bundle: ModelBundle? = nil, attempt: Int = 1) {
         guard !name.isEmpty else { return }
-        guard let url = URL(string: "http://127.0.0.1:11434/api/generate") else { return }
+        // 固定走 Ollama：试跑验的是 ollama create 的注册结果，换别的后端去验没有意义
+        // （那个后端根本不认识这份注册）。所以这里用固定的 Ollama 端点，
+        // 而不是 activeBackend。
+        let be = LLMBackend(.ollama)
         verifying.insert(name)
         verifyNote[name] = "正在试跑…"
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.timeoutInterval = 600
-        let body: [String: Any] = [
-            "model": name,
-            "prompt": "ping",
-            "stream": false,
-            "options": ["num_predict": 4, "temperature": 0],
-            "keep_alive": 0,
-        ]
-        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
 
-        URLSession.shared.dataTask(with: req) { [weak self] data, resp, err in
-            guard let self else { return }
-            let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
-            let d = data ?? Data()
-            let raw = String(data: d, encoding: .utf8) ?? ""
-            let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any]
-            let apiErr = obj?["error"] as? String ?? ""
-            DispatchQueue.main.async {
-                if code == 200, apiErr.isEmpty, obj?["response"] != nil {
-                    let ec = (obj?["eval_count"] as? NSNumber)?.doubleValue ?? 0
-                    let ed = (obj?["eval_duration"] as? NSNumber)?.doubleValue ?? 0
-                    let tps = (ec > 0 && ed > 0) ? ec / (ed / 1_000_000_000) : 0
-                    self.verifyNote[name] = tps > 0
-                        ? String(format: "✓ 试跑可用 · %.0f tok/s", tps)
-                        : "✓ 试跑可用"
-                    self.verifying.remove(name)
-                    self.log += "\n[试跑] \(name) 返回正常"
-                    if tps > 0 {
-                        self.log += String(format: "，%.1f tok/s", tps)
-                        self.benchRecords[name] = BenchRecord(model: name, tps: tps, prefill: 0,
-                                                              tokens: Int(ec), at: Date(),
-                                                              note: "注册后试跑")
+        Task {
+            do {
+                let r = try await be.complete(
+                    model: name, prompt: "ping",
+                    o: ChatOptions(temperature: 0, numPredict: 4, numCtx: 2048, keepAlive: 0),
+                    timeout: 600)
+                // 思考型模型可能 4 个 token 全用在思考上，response 是空串。
+                // 只要产出了 token 就算跑得起来，不能因此判失败。
+                let alive = !r.text.isEmpty || r.stats.outputTokens > 0
+                if alive {
+                    let tps = r.stats.decodeTokPerSec
+                    await MainActor.run {
+                        self.verifyNote[name] = tps > 0
+                            ? String(format: "✓ 试跑可用 · %.0f tok/s", tps)
+                            : "✓ 试跑可用"
+                        self.verifying.remove(name)
+                        self.log += "\n[试跑] \(name) 返回正常"
+                        if tps > 0 {
+                            self.log += String(format: "，%.1f tok/s", tps)
+                            self.benchRecords[name] = BenchRecord(
+                                model: name, tps: tps, prefill: 0,
+                                tokens: r.stats.outputTokens, at: Date(),
+                                note: "注册后试跑")
+                        }
+                        self.log += "\n"
+                        print("MM_PROBE_RESULT \(name) OK \(self.verifyNote[name] ?? "")")
+                        self.probeExitIfRequested()
                     }
-                    self.log += "\n"
-                    print("MM_PROBE_RESULT \(name) OK \(self.verifyNote[name] ?? "")")
-                    self.probeExitIfRequested()
                     return
                 }
-                let bad = (apiErr + " " + raw).lowercased()
+                throw BackendError.decode("返回里没有 response 字段")
+            } catch {
+                let raw = (error as? BackendError)?.errorDescription ?? error.localizedDescription
+                let bad = raw.lowercased()
                 let mismatch = bad.contains("mismatch") || bad.contains("mmproj") || bad.contains("n_embd")
-                if mismatch, attempt == 1, let b = bundle, b.projector != nil {
-                    self.log += "\n[试跑] 投影器与主模型不匹配，自动去掉投影器重建纯文本版…\n"
-                    self.rebuildPlain(name: name, bundle: b)
-                    return
-                }
-                let why = apiErr.isEmpty ? Self.shortReason(raw, code: Int32(code)) : apiErr
-                self.verifyNote[name] = "✗ 试跑失败：\(why)"
-                self.verifying.remove(name)
-                print("MM_PROBE_RESULT \(name) FAIL \(why)")
-                self.probeExitIfRequested()
-                self.log += "\n[试跑失败] HTTP \(code)\n\(raw.prefix(500))\n"
-                if err != nil, code < 0 {
-                    self.log += "（连不上 Ollama：\(err?.localizedDescription ?? "")）\n"
+                await MainActor.run {
+                    if mismatch, attempt == 1, let b = bundle, b.projector != nil {
+                        self.log += "\n[试跑] 投影器与主模型不匹配，自动去掉投影器重建纯文本版…\n"
+                        self.rebuildPlain(name: name, bundle: b)
+                        return
+                    }
+                    self.verifyNote[name] = "✗ 试跑失败：\(raw)"
+                    self.verifying.remove(name)
+                    print("MM_PROBE_RESULT \(name) FAIL \(raw)")
+                    self.probeExitIfRequested()
+                    self.log += "\n[试跑失败] \(raw.prefix(500))\n"
                 }
             }
-        }.resume()
+        }
     }
 
     /// 无人值守验证用：MM_PROBE_EXIT=1 时，试跑一有结论就退出进程，
@@ -2247,7 +2365,14 @@ final class AppState: ObservableObject {
 
     /// 能对话的模型：Ollama 里的都算，但纯嵌入模型排除
     var chatModels: [InstalledModel] {
-        installed.filter { m in
+        // 选中的是 OpenAI 兼容端点时，可对话模型来自那个端点的 /v1/models，
+        // 而不是 Ollama 的 manifests —— 这些模型不在本机 Ollama 里。
+        if let e = backends.first(where: { $0.id == activeBackendID }), e.kind == .openAICompat {
+            return (remoteModels[e.id] ?? []).map { name in
+                InstalledModel(name: name, sizeGB: 0, engine: e.label, quant: "MLX", modified: "—")
+            }
+        }
+        return installed.filter { m in
             guard m.engine == "Ollama" else { return false }
             if let man = manifest(m.name) {
                 if man.capabilities.contains("embedding") && !man.capabilities.contains("completion") {
@@ -2349,74 +2474,59 @@ final class AppState: ObservableObject {
         chatBusy = true
         chatError = nil
 
-        var msgs: [[String: Any]] = []
-        // 历史消息剥离图片：Ollama 视觉模型只处理最新一条带图 user 消息，
+        var turns: [ChatTurn] = []
+        // 历史消息剥离图片：视觉模型只处理最新一条带图 user 消息，
         // 历史图片重发只浪费带宽与上下文。只给最后一条 user 消息带 images。
         let lastUserWithImage = chat.dropLast().lastIndex { $0.role == "user" && !$0.images.isEmpty }
-        for m in chat.dropLast() {
-            var one: [String: Any] = ["role": m.role, "content": m.text]
-            if let li = lastUserWithImage, chat.dropLast()[li].id == m.id {
-                one["images"] = m.images
-            }
-            msgs.append(one)
+        let snapshot = Array(chat.dropLast())
+        for (i, m) in snapshot.enumerated() {
+            let imgs = (lastUserWithImage == i) ? m.images : []
+            turns.append(ChatTurn(role: m.role, text: m.text, images: imgs))
         }
         let model = chatModel
         let ctx = chatCtx
+        chatThinking = ""
 
         chatTask = Task { [weak self] in
             guard let self else { return }
-            guard let url = URL(string: "http://127.0.0.1:11434/api/chat") else { return }
-            var req = URLRequest(url: url)
-            req.httpMethod = "POST"
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.timeoutInterval = 600
-            let body: [String: Any] = [
-                "model": model,
-                "messages": msgs,
-                "stream": true,
-                "options": ["num_ctx": ctx, "temperature": 0.7],
-            ]
-            req.httpBody = try? JSONSerialization.data(withJSONObject: body)
-
+            let be = self.activeBackend
+            let o = ChatOptions(temperature: 0.7, numCtx: ctx)
             do {
-                let (bytes, resp) = try await URLSession.shared.bytes(for: req)
-                let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
-                if code != 200 {
-                    var detail = ""
-                    for try await line in bytes.lines { detail += line }
-                    self.chat[idx].text = "调用失败（HTTP \(code)）"
-                    self.chatError = detail.isEmpty ? "Ollama 服务是否在运行？" : detail
-                    self.chatBusy = false
-                    return
-                }
-                for try await line in bytes.lines {
+                for try await ev in be.streamChat(model: model, turns: turns, o: o, timeout: 600) {
                     if Task.isCancelled { break }
-                    guard let d = line.data(using: .utf8),
-                          let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { continue }
-                    if let piece = (o["message"] as? [String: Any])?["content"] as? String, !piece.isEmpty {
+                    switch ev {
+                    case .delta(let piece):
                         self.chat[idx].text += piece
-                    }
-                    if o["done"] as? Bool == true {
-                        let ec = (o["eval_count"] as? NSNumber)?.doubleValue ?? 0
-                        let ed = (o["eval_duration"] as? NSNumber)?.doubleValue ?? 0
-                        if ec > 0, ed > 0 {
-                            // 对话里顺手记一版速度：上下文里有图片和长 prompt，
-                            // 通常比 160 token 的标准实测偏低，但仍是这台机器上的真实数
-                            let tps = ec / (ed / 1_000_000_000)
-                            let pc = (o["prompt_eval_count"] as? NSNumber)?.doubleValue ?? 0
-                            let pd = (o["prompt_eval_duration"] as? NSNumber)?.doubleValue ?? 0
+                    case .thinking(let th):
+                        // 思考型模型前几秒全在这里；不收下来界面就是一片空白
+                        self.chatThinking += th
+                    case .finish(let st):
+                        // 对话里顺手记一版速度：上下文里有图片和长 prompt，
+                        // 通常比标准实测偏低，但仍是这台机器上的真实数
+                        if st.outputTokens > 0, st.decodeTokPerSec > 0 {
                             self.benchRecords[model] = BenchRecord(
-                                model: model, tps: tps,
-                                prefill: pd > 0 ? pc / (pd / 1_000_000_000) : 0,
-                                tokens: Int(ec), at: Date(),
+                                model: model, tps: st.decodeTokPerSec,
+                                prefill: st.prefillTokPerSec,
+                                tokens: st.outputTokens, at: Date(),
                                 note: String(format: "对话记录 · %d tokens，含 %d 张图",
-                                             Int(ec), imgCount))
+                                             st.outputTokens, imgCount))
                         }
                     }
                 }
+                if Task.isCancelled {
+                    // 用户点了停止：保留已收到的内容，不写「没有回复」
+                } else if self.chat[idx].text.isEmpty {
+                    // 关键分支：思考型模型可能把 token 预算全花在思考上，
+                    // 正文一个都没有。这时说「没有收到回复」是错的，
+                    // 会让人以为连接断了。
+                    self.chat[idx].text = self.chatThinking.isEmpty
+                        ? "（没有收到回复）"
+                        : "（只产生了思考内容，没有正文。这个模型的思考很长，换非思考模型或放宽长度限制）"
+                }
             } catch {
                 if !Task.isCancelled {
-                    self.chatError = error.localizedDescription
+                    self.chatError = (error as? BackendError)?.errorDescription
+                        ?? "\(error.localizedDescription)（后端：\(self.activeBackendLabel)）"
                     if self.chat[idx].text.isEmpty { self.chat[idx].text = "（没有收到回复）" }
                 }
             }
@@ -2428,55 +2538,26 @@ final class AppState: ObservableObject {
 
     /// 一次模型调用：非流式，带工具定义。返回（文本，工具调用列表，是否结束）。
     /// 用非流式是为了拿到完整 tool_calls；对话页用流式是为了逐字显示。
+    ///
+    /// 消息历史用 Ollama 方言构造（assistant.tool_calls + role:tool/name 配对），
+    /// 走 OpenAI 兼容端点时在这里翻译成 tool_call_id 配对的形式。
     private func agentCall(model: String, messages: [[String: Any]]) async
         -> (text: String, calls: [ToolCall], done: Bool)? {
-        guard let url = URL(string: "http://127.0.0.1:11434/api/chat") else { return nil }
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.timeoutInterval = 600
-        let body: [String: Any] = [
-            "model": model,
-            "messages": messages,
-            "tools": AgentTools.definitions,
-            "stream": false,
-            "options": ["num_ctx": 32768, "temperature": 0.3],
-        ]
-        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        let be = activeBackend
+        let msgs = be.kind == .ollamaNative
+            ? messages
+            : LLMBackend.openAIMessages(fromOllama: messages)
         do {
-            let (data, resp) = try await URLSession.shared.data(for: req)
-            let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
-            guard code == 200 else {
-                let detail = String(data: data, encoding: .utf8) ?? ""
-                return (text: "调用失败（HTTP \(code)）：\(detail.prefix(300))", calls: [], done: false)
-            }
-            guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                return (text: "返回无法解析", calls: [], done: false)
-            }
-            let msg = obj["message"] as? [String: Any] ?? [:]
-            let text = msg["content"] as? String ?? ""
-            let done = (obj["done"] as? Bool) ?? false
-            var calls: [ToolCall] = []
-            if let tc = msg["tool_calls"] as? [[String: Any]] {
-                for c in tc {
-                    if let f = c["function"] as? [String: Any],
-                       let name = f["name"] as? String {
-                        var args: [String: String] = [:]
-                        // arguments 可能是对象，也可能是 JSON 字符串，两种都接
-                        if let a = f["arguments"] as? [String: Any] {
-                            for (k, v) in a { args[k] = String(describing: v) }
-                        } else if let s = f["arguments"] as? String,
-                                  let data = s.data(using: .utf8),
-                                  let a = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                            for (k, v) in a { args[k] = String(describing: v) }
-                        }
-                        calls.append(ToolCall(name: name, arguments: args))
-                    }
-                }
-            }
-            return (text, calls, done)
+            let reply = try await be.rawChat(
+                model: model, messages: msgs,
+                o: ChatOptions(temperature: 0.3, numCtx: 32768,
+                               tools: AgentTools.definitions),
+                timeout: 600)
+            let calls = reply.toolCalls.map { ToolCall(name: $0.name, arguments: $0.arguments) }
+            return (reply.text, calls, true)
         } catch {
-            return (text: "调用出错：\(error.localizedDescription)", calls: [], done: false)
+            let why = (error as? BackendError)?.errorDescription ?? error.localizedDescription
+            return (text: "调用出错（\(activeBackendLabel)）：\(why)", calls: [], done: false)
         }
     }
 
@@ -2658,34 +2739,20 @@ final class AppState: ObservableObject {
         benchRunning = model
         benchMsg = "正在生成 160 tokens…"
         defer { benchRunning = nil }
-        guard let url = URL(string: "http://127.0.0.1:11434/api/generate") else { return }
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.timeoutInterval = 600
-        let body: [String: Any] = [
-            "model": model,
-            "prompt": "用三句话解释什么是情感计算。",
-            "stream": false,
-            "options": ["num_predict": 160, "temperature": 0.7]
-        ]
-        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        let be = activeBackend
         do {
-            let (data, _) = try await URLSession.shared.data(for: req)
-            guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                benchMsg = "返回内容无法解析"
-                return
-            }
-            let ec = (obj["eval_count"] as? NSNumber)?.doubleValue ?? 0
-            let ed = (obj["eval_duration"] as? NSNumber)?.doubleValue ?? 0
-            let pc = (obj["prompt_eval_count"] as? NSNumber)?.doubleValue ?? 0
-            let pd = (obj["prompt_eval_duration"] as? NSNumber)?.doubleValue ?? 0
-            if ec > 0, ed > 0 {
-                let tps = ec / (ed / 1_000_000_000.0)
-                let ptps = pd > 0 ? pc / (pd / 1_000_000_000.0) : 0
+            // 走 complete（裸补全）而不是 chat：基础模型没有对话模板，
+            // 用 chat 会拿到空回复，会被误判成「这个模型跑不动」。
+            let r = try await be.complete(
+                model: model, prompt: "用三句话解释什么是情感计算。",
+                o: ChatOptions(temperature: 0.7, numPredict: 160, numCtx: 4096),
+                timeout: 600)
+            let tps = r.stats.decodeTokPerSec
+            if tps > 0 {
+                let ptps = r.stats.prefillTokPerSec
                 let old = benchRecords[model]
                 var note = ""
-                if let o = old, o.tokens == Int(ec) {
+                if let o = old, o.tokens == r.stats.outputTokens {
                     let d = (tps - o.tps) / max(1, o.tps) * 100
                     if abs(d) >= 5 { note = String(format: "比上次 %+.0f%%", d) }
                 }
@@ -2693,15 +2760,21 @@ final class AppState: ObservableObject {
                     note += note.isEmpty ? "" : " · "
                     note += String(format: "%.1f GB 权重", m.sizeGB)
                 }
+                if note.isEmpty { note = be.kind.label }
                 benchRecords[model] = BenchRecord(model: model, tps: tps, prefill: ptps,
-                                                  tokens: Int(ec), at: Date(), note: note)
-                benchMsg = String(format: "生成 %.1f tok/s · 预填充 %.0f tok/s · %d tokens",
-                                  tps, ptps, Int(ec))
+                                                  tokens: r.stats.outputTokens, at: Date(),
+                                                  note: note)
+                // 口径必须显示出来：服务端计时与客户端墙钟不是同一个量
+                benchMsg = String(format: "生成 %.1f tok/s · 预填充 %.0f tok/s · %d tokens [%@]",
+                                  tps, ptps, r.stats.outputTokens, r.stats.source.label)
             } else {
-                benchMsg = "返回中缺少 eval 统计，请确认模型已加载"
+                benchMsg = (r.text.isEmpty && r.stats.outputTokens == 0)
+                    ? "没有产出任何 token（模型可能没加载成功）"
+                    : "返回中缺少耗时统计（\(be.kind.label) 端点不报 eval 耗时）"
             }
         } catch {
-            benchMsg = "调用失败：\(error.localizedDescription)（Ollama 服务是否在运行？）"
+            let why = (error as? BackendError)?.errorDescription ?? error.localizedDescription
+            benchMsg = "调用失败：\(why)（后端：\(activeBackendLabel)）"
         }
     }
 
@@ -2762,46 +2835,39 @@ final class AppState: ObservableObject {
             // 针放在最后，紧邻问题，测"读完整段后能否提取尾部信息"
             let prompt = hay + "\n\n" + needle + "\n\n" + "请只回答：上面提到的验证码是什么？"
 
-            guard let url = URL(string: "http://127.0.0.1:11434/api/generate") else {
-                await MainActor.run { self.benchMsg = "Ollama 地址无效" }
-                return
-            }
-            var req = URLRequest(url: url)
-            req.httpMethod = "POST"
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.timeoutInterval = 900
-            let body: [String: Any] = [
-                "model": model,
-                "prompt": prompt,
-                "stream": false,
-                "options": ["num_predict": 32, "temperature": 0.0, "num_ctx": max(targetTokens + 2048, 4096)]
-            ]
-            req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+            let be = self.activeBackend
             do {
-                let (data, _) = try await URLSession.shared.data(for: req)
-                guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                    await MainActor.run { self.benchMsg = "返回无法解析" }
-                    return
-                }
-                let answer = (obj["response"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                let ctxLen = (obj["prompt_eval_count"] as? NSNumber)?.intValue ?? approx
+                let r = try await be.complete(
+                    model: model, prompt: prompt,
+                    o: ChatOptions(temperature: 0, numPredict: 32,
+                                   numCtx: max(targetTokens + 2048, 4096)),
+                    timeout: 900)
+                let answer = r.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                // OpenAI 兼容端点不一定回 prompt_eval_count，退化用估算值并标注
+                let ctxLen = r.stats.promptTokens > 0 ? r.stats.promptTokens : approx
+                let exact = r.stats.promptTokens > 0
                 let correct = answer.contains("紫荆花") || answer.contains("4278") || answer.contains("四二七八")
                 await MainActor.run {
-                    self.lctxDetail = "上下文 \(ctxLen) token · 模型回答「\(answer)」"
+                    self.lctxDetail = "上下文 \(ctxLen) token\(exact ? "" : "（估算）") · 模型回答「\(answer)」"
                     self.lctxRecords[model] = LctxRecord(model: model, passed: correct,
                                                          ctxTokens: ctxLen, answer: answer, at: Date())
                     if correct {
                         self.lctxResult = "✅ 长上下文稳定：正确提取出「紫荆花四二七八」"
                         self.benchMsg = "长上下文测试通过"
+                    } else if answer.isEmpty {
+                        // 思考型模型在 32 token 预算下可能全用在思考上
+                        self.lctxResult = "⚠️ 无有效回答：模型在这段上下文下没给出正文（可能全花在思考上）"
+                        self.benchMsg = "长上下文测试未得出结论"
                     } else {
                         self.lctxResult = "⚠️ 长上下文可能已失效：模型答「\(answer)」，未提取到正确答案"
                         self.benchMsg = "长上下文测试失败——这个模型在 \(ctxLen) token 下已不稳定"
                     }
                 }
             } catch {
+                let why = (error as? BackendError)?.errorDescription ?? error.localizedDescription
                 await MainActor.run {
-                    self.benchMsg = "测试失败：\(error.localizedDescription)"
-                    self.lctxResult = "❌ 测试出错：\(error.localizedDescription)"
+                    self.benchMsg = "测试失败：\(why)"
+                    self.lctxResult = "❌ 测试出错：\(why)"
                 }
             }
         }
@@ -2960,8 +3026,9 @@ struct MindModelApp: App {
                             ?? "a photo of a red apple on a wooden table, soft daylight"
                         let ex = ProcessInfo.processInfo.environment["MM_IMG_EXIT"] == "1"
                         let ps = ProcessInfo.processInfo.environment["MM_IMG_PRESET"]
+                        let sm = ProcessInfo.processInfo.environment["MM_IMG_SAMPLER"]
                         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
-                            state.img.autoRun(modelID: m, prompt: p, exitWhenDone: ex, preset: ps)
+                            state.img.autoRun(modelID: m, prompt: p, exitWhenDone: ex, preset: ps, sampler: sm)
                         }
                     }
                     // 无人值守改图：MM_EDIT=<底图路径>，可选 MM_EDIT_RECT="x0,y0,w,h"（归一化）、

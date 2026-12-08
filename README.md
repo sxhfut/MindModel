@@ -149,6 +149,45 @@ MindModel 专注**本地模型**，模型来源分三层，相互补充：
 
 细节见 `docs/imagegen.md`。
 
+## 推理后端（文本这条线）
+
+先说清楚边界：**生图与改图不在这套抽象里**。oMLX 与 Ollama 都是 LLM/VLM 服务器，
+不提供扩散模型管线，所以生图那条线保持自立（内置 `sd-cli`）。这里抽象的是对话、
+智能体、实测用到的**文本推理**。
+
+两种线协议，两套适配器：
+
+| 类型 | 路径 | 谁在用 | 速度数据来源 |
+|---|---|---|---|
+| Ollama 原生 | `/api/chat`、`/api/generate`、`/api/tags` | Ollama | 服务端 `eval_count/eval_duration`，精确 |
+| OpenAI 兼容 | `/v1/chat/completions`、`/v1/models` | oMLX、vLLM、LM Studio、llama.cpp server | `stream_options.include_usage` 拿服务端计时；拿不到才退化按分片估 |
+
+差异不止路径，有三处必须显式处理，否则错得无声：
+
+1. **多模态图片**：Ollama 收裸 base64 数组；OpenAI 要 `content` 数组 + `data:` URL。
+2. **工具调用**：Ollama 的 `role:tool` 按 `name` 配对；OpenAI 必须用 `tool_call_id`
+   与 assistant 的 `tool_calls` 一一对应，缺了第二轮就 400。
+3. **思考通道**：思考型模型（`qwen4-35b`、mindchan 系列）先吐 `thinking` /
+   `reasoning_content`，`content` 长时间是空串。不单独收起来，界面就是「点了没反应」。
+
+`/v1` 这一层做得归一化：少写会拼成 `/chat/completions`（404），多写会成
+`/v1/v1/chat/completions`（404），两种都自动吸收。
+
+选后端的位置：**实测页顶部「推理后端」卡片**——可切换、可探测、可加任意
+OpenAI 兼容端点；对话页标题栏也有一个快捷切换。
+
+跨后端对照用 `build/tools/backendbench`（与 App 共用同一份 `Sources/Backends.swift`，
+量的就是应用真实路径）：
+
+```bash
+./build/tools/backendbench \
+  --spec "ollama|http://127.0.0.1:11434|qwen2.5:3b" \
+  --spec "openai|http://127.0.0.1:8099|qwen2.5-3b|$OMLX_KEY" \
+  --tokens 128 --runs 3
+```
+
+细节见 `docs/backends.md`。
+
 ## 架构
 
 一套算法，三种壳。内核是 Rust 纯逻辑，外层 Tauri 桌面 / 浏览器兜底 / CLI 三种入口共用同一份前端：

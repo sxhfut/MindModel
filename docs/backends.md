@@ -1,0 +1,184 @@
+# 推理后端：MindModel 自立，还是基于 oMLX
+
+> 结论先行，数据在后。所有数字均为本机实测，测量方法与口径写在每个数旁边。
+
+## 一、结论
+
+**这不是一个二选一的问题，因为 oMLX 覆盖不了 MindModel 的主要算力。**
+
+MindModel 的能力由两条完全不同的技术栈组成：
+
+| 能力 | 运行时 | 占算力 | oMLX 能否接管 |
+|---|---|---|---|
+| 生图 / 改图（MOSS-Image、Qwen-Image） | stable-diffusion.cpp（内置 `sd-cli`） | **约 95% 以上的实际耗时** | **不能** |
+| 文本推理（对话、智能体、实测、选型顾问） | LLM 服务器 | 很小 | 能 |
+
+oMLX 的官方定位是 `Production-ready LLM server for Apple Silicon`。核查其 app bundle：
+只有 `mlx`（LLM/VLM）、`mlx_audio`（TTS/ASR）、`mlx_vlm`，**没有任何扩散模型管线**
+（`grep -riE "diffusion|stable.diffusion|flux|sdxl"` 在 `Resources/` 下只命中
+`librosa` 的 `spectral flux` 与 `mlx_audio` 的 TTS diffusion head，与文生图无关）。
+Ollama 同样只做 LLM/VLM/embedding。
+
+所以：
+
+- **生图与改图必须自立**，这是 MindModel 的护城河，也是 95% 的等待时间所在。
+  换成 oMLX 一点都不会更快——它根本不跑这条线。
+- **文本那条线可以插拔**。已经把硬编码的 `127.0.0.1:11434` 抽成协议层，
+  Ollama 原生与 OpenAI 兼容两种适配器并存。oMLX 接进来是多一个选项，不是换引擎。
+
+**关于「会不会更快」**：对生图，无关；对文本，oMLX（MLX）确实比 llama.cpp 快一些，
+但收益落在占比最小的那部分上，**不会让 MindModel 变快**。真正决定生图速度的还是
+采样器、步数、分辨率——那些已在 `docs/imagegen.md` 里量过。
+
+## 二、实测数据
+
+### 2.1 文本解码速度（本机 M5 Max / 128 GB）
+
+| 后端 | 模型 | 权重 | 解码 tok/s | 口径 | 首 token |
+|---|---|---|---|---|---|
+| oMLX 0.8.5（MLX） | Qwen2.5-3B-Instruct-4bit | 1.7 GB | **220.7** | 服务端计时 | 0.02 s |
+| Ollama（llama.cpp） | qwen4-35b-a3b Q8_0（55.5B MoE，激活约 3B） | 60.3 GB | **82.7** | 服务端计时 | 0.03 s |
+| Ollama（llama.cpp） | mindchan-4b Q4_K_M（4B 稠密） | 3.3 GB | **153.5** | 服务端计时 | 0.01 s |
+
+测量条件：同一提示词「用三句话解释什么是情感计算。」、温度 0、上限 128 token、
+预热 1 轮丢弃后取 3 轮中位数。工具：`build/tools/backendbench`（与 App 共用
+`Sources/Backends.swift`，量的就是应用真实路径）。
+
+**读这张表的纪律**：
+
+- 220.7 与 153.5 是**不同模型**（3B vs 4B），只能作同量级的方向性参考，不能当严格对照。
+  按参数量归一后，MLX 仍高约 15–20%，但这是推断，不是测量。
+- 真正严格的对照（同源同量化级：`Qwen3-30B-A3B-Instruct-2507` 的 GGUF Q4_K_M
+  对 MLX 4bit）需要再下 17 GB 权重，本轮未完成，**不写结论**。
+- 82.7 与另外两行不可比：它是 60 GB Q8_0 的 MoE，压的是内存带宽而不是算力。
+  它的价值是给出「你日常在跑的那个模型」的现状基线。
+
+### 2.2 一个必须记住的坑：按分片估 tok/s 会错 13 倍
+
+第一次测 oMLX 时得到 **10.9 tok/s**，而服务端自报 `generation_tokens_per_second`
+是 **148.77**。原因：oMLX 把整段正文合批成一个 SSE 分片发出，按「分片数 ≈ token 数」
+去估完全失真（3 个分片承载了 80 多个 token）。
+
+修法：请求时带 `stream_options: {"include_usage": true}`，读 usage 块里的
+`generation_tokens_per_second` / `time_to_first_token` / `prompt_tokens_per_second`。
+这样 OpenAI 兼容端点也能给出**服务端口径**的数，和 Ollama 的 `eval_duration` 同源可比。
+
+服务端不认 `stream_options` 时（少见），自动去掉重试一次，退化为按分片估并把
+口径标成「客户端墙钟」——精度降级，但不让请求失败。
+
+### 2.3 一个必须处理的语义：思考型模型
+
+`qwen4-35b` 与 mindchan 系列带 `capabilities: thinking`。实测 num_predict=128 时，
+**128 个 token 全部落在 `thinking` 通道，`content` 始终是空串**。
+
+如果只读 `content`，界面表现是「点了没反应」或「模型不回话」，而实际它在正常工作。
+现在：
+
+- `StreamAssembler` 单独收集 `thinking`（Ollama 的 `message.thinking`、
+  OpenAI 的 `delta.reasoning_content`），不混进正文；
+- 对话页在有思考无正文时显示「正在思考」区块，而不是空白；
+- 全部思考完仍无正文时，明确提示「只产生了思考内容，没有正文」，
+  而不是「没有收到回复」——后者会让人去查网络，方向完全错。
+
+## 三、架构
+
+```
+                       ┌──────────────────────────────┐
+   对话 / 智能体 / 实测 ─┤  LLMBackend（Sources/Backends.swift） │
+                       └──────────────┬───────────────┘
+                                      │ 按 kind 分派
+                    ┌─────────────────┴─────────────────┐
+                    │                                   │
+        ┌───────────▼───────────┐         ┌─────────────▼────────────┐
+        │   Ollama 原生          │         │   OpenAI 兼容              │
+        │   /api/chat            │         │   /v1/chat/completions    │
+        │   /api/generate        │         │   /v1/models              │
+        │   /api/tags            │         │   （oMLX/vLLM/LM Studio）  │
+        └───────────────────────┘         └──────────────────────────┘
+```
+
+关键设计决定：**请求体构造与流式解析都是纯函数**（`ollamaBody` / `openAIBody` /
+`openAIMessages` / `StreamAssembler.feed` / `parseReply`），不碰网络。这样可以在
+没有运行任何服务器的机器上做完整回归测试——`make-test.sh` 里 84 项后端测试全部
+是纯函数断言。
+
+### 3.1 三处不能「只改 URL」的协议差异
+
+1. **多模态图片**
+   - Ollama：消息上挂 `images: [base64]`（裸 base64，无 `data:` 前缀）
+   - OpenAI：`content` 变成数组，图片是 `{type:"image_url", image_url:{url:"data:image/png;base64,..."}}`
+
+2. **工具调用配对**
+   - Ollama：`role:"tool"` 用 `name` 与 assistant 的 `tool_calls` 配对
+   - OpenAI：必须用 `tool_call_id` 一一对应，缺了第二轮直接 400
+
+   翻译在 `LLMBackend.openAIMessages(fromOllama:)`，id 是本地合成的
+   （`call_0`、`call_1`…），只用于配对，不参与推理。
+
+3. **思考通道**：见 2.3。
+
+另外 `/v1` 这一层做了归一化：少写拼成 `/chat/completions`（404）、多写拼成
+`/v1/v1/chat/completions`（404），两种都自动吸收。
+
+### 3.2 裸补全为什么要单独留一条路
+
+注册后试跑、实测、长上下文测试原本都用 `/api/generate`。OpenAI 兼容端点没有对应
+端点，退化成「一条 user 消息的 chat」。但**不能反过来**：对没有对话模板的基础模型
+（base / completion 模型）走 `/api/chat` 会得到空回复，会被误判成「这个模型不能用」。
+所以 `complete()` 在 Ollama 侧坚持走 `/api/generate`。
+
+## 四、怎么用 oMLX
+
+### 4.1 启动
+
+```bash
+# 端口别用 8000：本机实测 8000 上常坐着别的 python 服务
+/Applications/oMLX.app/Contents/MacOS/omlx-cli serve \
+  --model-dir ~/.omlx/models --host 127.0.0.1 --port 8099 --headless
+```
+
+oMLX 从 `--model-dir` 的**子目录**发现模型：每个子目录里放 `config.json` +
+`*.safetensors`。HuggingFace 的 `~/.cache/huggingface/hub` 布局它不认，要单独放一份。
+
+```bash
+mkdir -p ~/.omlx/models/qwen2.5-3b
+R=https://huggingface.co/mlx-community/Qwen2.5-3B-Instruct-4bit/resolve/main
+for f in config.json tokenizer.json tokenizer_config.json special_tokens_map.json \
+         added_tokens.json vocab.json merges.txt generation_config.json; do
+  curl -sL -o ~/.omlx/models/qwen2.5-3b/$f $R/$f
+done
+curl -L -C - -o ~/.omlx/models/qwen2.5-3b/model.safetensors $R/model.safetensors
+```
+
+注意：`hf download` 在本机实测会卡在 62 KB 不动（进程活着但不写盘），
+`curl -C -` 断点续传反而稳定。上面那 8 个小文件 30 秒内下完，主权重 1.7 GB 约 8 分钟。
+
+### 4.2 接进 MindModel
+
+实测页顶部「推理后端」卡片 → 「新增 OpenAI 兼容」→ 自动从
+`~/.omlx/settings.json` 读端口与 api key（读不到就用 8080 让你手填）→ 「拉取模型清单」。
+
+api key 校验：`settings.json` 里 `auth.skip_api_key_verification` 为 `"False"`（**字符串**）
+时是开启校验，请求要带 `Authorization: Bearer sk-omlx-...`。代码里 `truthy()`
+三种写法都认（`true` / `"true"` / `"True"`）。
+
+### 4.3 oMLX 的运行时行为
+
+- **按需加载 + LRU**：首次请求有加载延迟（预热 1.51 s，之后 0.02 s）。
+- **内存守卫**：`tier=balanced`，ceiling 91.7 GB。日志会提示 Metal 上限
+  （107.5 GB）低于 oMLX 静态上限（120 GB），要放开得
+  `sudo sysctl iogpu.wired_limit_mb=122880`。默认不动是安全的。
+- **多模型共存**：`/v1/models` 会把 `mlx_audio`（TTS）与 `llm` 一起列出来，
+  选模型时注意 `model_type`。
+
+## 五、已知限制
+
+1. **同源同量化级的严格对照未完成**。要下 17 GB 的
+   `mlx-community/Qwen3-30B-A3B-Instruct-2507-4bit` 才能与 Ollama 侧
+   `mindchan-30b`（同源 Q4_K_M）直接比。届时用 `backendbench --spec` 两行即可。
+2. **oMLX 没有扩散模型**，永远无法接管生图。这不是版本问题，是定位问题。
+3. **`/v1` 之外的 Ollama 私有能力没有等价物**：`keep_alive`（用完卸载）、
+   `/api/embed` 的模型维度推断、`/api/show` 的 `capabilities`。跨到 OpenAI 端点时
+   这些能力静默降级，代码里已标注。
+4. **智能体工具环在 OpenAI 端点上未做端到端实测**（翻译层有单测覆盖，
+   但没有跑过一轮完整的多步工具调用）。Ollama 侧是实测过的。

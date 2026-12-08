@@ -2982,6 +2982,15 @@ struct ChatView: View {
         VStack(alignment: .leading, spacing: 10) {
             Card(pad: 10) {
                 HStack(spacing: 8) {
+                    // 后端：Ollama 原生 或 任意 OpenAI 兼容服务（oMLX / vLLM / LM Studio）
+                    Picker("", selection: $s.activeBackendID) {
+                        ForEach(s.backends) { e in
+                            Text(e.label).tag(e.id)
+                        }
+                    }
+                    .labelsHidden().frame(width: 120).controlSize(.small)
+                    .help("推理后端。Ollama 走 /api/*，oMLX 等走 /v1/*")
+
                     Picker("", selection: $s.chatModel) {
                         Text("选择模型").tag("")
                         ForEach(s.chatModels) { m in
@@ -3039,7 +3048,26 @@ struct ChatView: View {
                                 bubble(m).id(m.id)
                             }
                             if s.chatBusy && s.chat.last?.text.isEmpty == true {
-                                Text("正在生成…").font(.system(size: 12)).foregroundStyle(.secondary)
+                                // 思考型模型前几秒正文是空的，此时显示「正在生成…」
+                                // 会让人以为卡住了。把思考通道的内容露出来。
+                                if s.chatThinking.isEmpty {
+                                    Text("正在生成…").font(.system(size: 12)).foregroundStyle(.secondary)
+                                } else {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text("正在思考")
+                                            .font(.system(size: 11, weight: .medium))
+                                            .foregroundStyle(T.accent)
+                                        Text(s.chatThinking)
+                                            .font(.system(size: 12))
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(6)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                    .padding(8)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(Color.secondary.opacity(0.07))
+                                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                                }
                             }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -3419,6 +3447,97 @@ struct BenchView: View {
             return e > 0 ? (r.tps - e) / e * 100 : nil
         }
         return VStack(alignment: .leading, spacing: 12) {
+            Card {
+                VStack(alignment: .leading, spacing: 10) {
+                    SectionHead(title: "推理后端",
+                                sub: "文本这条线的服务器。生图与改图走内置 sd-cli，与本卡片无关")
+                    HStack(spacing: 8) {
+                        Picker("", selection: $s.activeBackendID) {
+                            ForEach(s.backends) { e in
+                                Text(e.label).tag(e.id)
+                            }
+                        }
+                        .labelsHidden().frame(width: 160).controlSize(.small)
+                        .onChange(of: s.activeBackendID) { _, _ in
+                            s.probeBackends()
+                            if let e = s.backends.first(where: { $0.id == s.activeBackendID }),
+                               e.kind == .openAICompat {
+                                s.refreshRemoteModels(e)
+                            }
+                            // 换后端后原来的模型名不一定存在，清掉避免选中一个不存在的
+                            s.chatModel = s.chatModels.first?.name ?? ""
+                            s.agentModel = s.chatModels.first?.name ?? ""
+                        }
+
+                        Button("重新探测") { s.probeBackends() }
+                            .buttonStyle(.bordered).controlSize(.small)
+                        Button("拉取模型清单") {
+                            if let e = s.backends.first(where: { $0.id == s.activeBackendID }) {
+                                s.refreshRemoteModels(e)
+                            }
+                        }
+                        .buttonStyle(.bordered).controlSize(.small)
+                        Button("新增 OpenAI 兼容") { s.addOpenAIEndpoint() }
+                            .buttonStyle(.bordered).controlSize(.small)
+                        Spacer()
+                    }
+
+                    ForEach(s.backends) { e in
+                        HStack(spacing: 8) {
+                            Badge(text: e.kind.label,
+                                  color: e.kind == .ollamaNative ? T.accent : T.good)
+                            Text(e.normalizedBase)
+                                .font(.system(size: 11, design: .monospaced))
+                            let h = s.backendHealth[e.id] ?? "未探测"
+                            Text(h)
+                                .font(.system(size: 11))
+                                .foregroundStyle(h.hasPrefix("✓") ? T.good
+                                                 : (h.hasPrefix("✗") ? T.bad : .secondary))
+                                .lineLimit(1)
+                            if !e.note.isEmpty {
+                                Text("· \(e.note)")
+                                    .font(.system(size: 11)).foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            if s.backends.count > 1 {
+                                Button("移除") { s.removeBackend(e.id) }
+                                    .buttonStyle(.plain)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+
+                    if let e = s.backends.first(where: { $0.id == s.activeBackendID }),
+                       e.kind == .openAICompat {
+                        HStack(spacing: 8) {
+                            Text("地址").font(.system(size: 11)).foregroundStyle(.secondary)
+                            TextField("http://127.0.0.1:8080", text: Binding(
+                                get: { e.baseURL },
+                                set: { v in s.updateBackend(e.id) { $0.baseURL = v } }))
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 11, design: .monospaced))
+                                .frame(width: 240)
+                            Text("key").font(.system(size: 11)).foregroundStyle(.secondary)
+                            SecureField("可空", text: Binding(
+                                get: { e.apiKey },
+                                set: { v in s.updateBackend(e.id) { $0.apiKey = v } }))
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 11))
+                                .frame(width: 160)
+                            Spacer()
+                        }
+                    }
+
+                    Text("口径提醒：Ollama 回 eval_duration，速度是服务端量的；"
+                         + "OpenAI 兼容端点不回耗时，tok/s 只能按客户端墙钟估。"
+                         + "两种数不要直接当同一个量比。")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
             Card {
                 VStack(alignment: .leading, spacing: 10) {
                     SectionHead(title: "让 Ollama 真跑一次",

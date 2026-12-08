@@ -1,20 +1,38 @@
 #!/bin/bash
-# 遮罩链路与画布交互的回归测试。不依赖 Xcode 工程，只要 swiftc。
+# 回归测试总入口。不依赖 Xcode 工程，只要 swiftc。
 #
-# 为什么要单独一个脚本：改图的核心风险（遮罩方向翻转、通道数、单点笔迹、坐标归一化）
-# 在界面上表现为「好像改了，但改的不是那儿」，靠人眼看缩略图很难发现。
-# 这些项必须每次改 MaskCanvas.swift 后自动跑一遍，失败时以非零码退出。
+# 为什么要自成一套：这里有两条风险最高的链路，错法都很隐蔽。
+#   1. 遮罩链路：遮罩方向翻转、通道数、单点笔迹、坐标归一化——界面上表现为
+#      「好像改了，但改的不是那儿」，靠人眼看缩略图很难发现。
+#   2. 后端协议：URL 少一层 /v1 是 404（看得见），但把 Ollama 的 NDJSON 喂给
+#      OpenAI 解析器是**静默返回空**或**拼出乱码**（看不见），表现为「模型不回话」。
+# 任何一条改过就必须整套跑一遍，失败时以非零码退出。
 set -e
 cd "$(dirname "$0")"
 
 OUT=build/tests
 mkdir -p "$OUT"
 
-echo "==> 编译测试（Sources/MaskCanvas.swift + Tools/MaskTests）"
+echo "==> 遮罩与画布（Sources/MaskCanvas.swift）"
 swiftc -O -swift-version 5 \
   -target arm64-apple-macos14.0 \
-  Sources/MaskCanvas.swift Tools/MaskTests/main.swift \
+  Sources/MaskCanvas.swift tools/MaskTests/main.swift \
   -o "$OUT/masktests"
-
-echo "==> 运行"
 "$OUT/masktests"
+
+echo
+echo "==> 推理后端抽象（Sources/Backends.swift）"
+swiftc -O -swift-version 5 \
+  -target arm64-apple-macos14.0 \
+  Sources/Backends.swift tools/BackendTests/main.swift \
+  -o "$OUT/backendtests"
+"$OUT/backendtests"
+
+echo
+echo "==> 重建跨后端基准工具"
+mkdir -p build/tools
+swiftc -O -swift-version 5 \
+  -target arm64-apple-macos14.0 \
+  Sources/Backends.swift tools/BackendBench/main.swift \
+  -o build/tools/backendbench 2>/dev/null
+echo "    build/tools/backendbench"
