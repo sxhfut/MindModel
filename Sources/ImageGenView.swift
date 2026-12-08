@@ -432,6 +432,15 @@ struct ImageGenView: View {
                         .font(.system(size: 11)).foregroundStyle(.tertiary)
                 }
 
+                if let w = st.warmupNote, !st.running {
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "clock.arrow.circlepath")
+                            .font(.system(size: 10)).foregroundStyle(T.accent)
+                        Text(w).font(.system(size: 11)).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
                 // 画质诊断：把「这张为什么会发软」直接说在参数旁边，
                 // 而不是让人反复调种子碰运气。
                 if !st.qualityNotes.isEmpty && !st.running {

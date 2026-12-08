@@ -79,11 +79,16 @@ enum ImgFamily: String {
         }
     }
 
-    /// 各族的采样默认值。数值来自 stable-diffusion.cpp 对应模型的官方示例文档，
+    /// 各族的采样默认值。步数/cfg/尺寸来自 stable-diffusion.cpp 对应模型的官方示例文档，
     /// 不是猜的：换族必须换 cfg，否则出图会糊或过曝。
+    ///
+    /// 采样器则来自本机实测（同种子、同提示词、中心 256² 原生裁切的细节指数）：
+    /// 768²/20 步下 euler 0.083 → dpm++2m 0.147（+77%）；
+    /// 1024²/30 步下 euler 0.100 → dpm++2m 0.145（+45%），耗时 328s vs 324s 基本持平。
+    /// 所以 MOSS 两族直接用 dpm++2m。Qwen 两族没做过同样对照，仍用引擎默认 euler。
     var defaults: (steps: Int, cfg: Double, sampler: String, size: Int) {
         switch self {
-        case .mossBase, .mossSFT: return (30, 3.0, "euler", 1024)
+        case .mossBase, .mossSFT: return (30, 3.0, "dpm++2m", 1024)
         case .qwen21: return (35, 5.0, "euler", 1024)
         case .qwen21Turbo: return (8, 1.0, "euler", 1024)
         case .qwen1: return (20, 2.5, "euler", 1024)
@@ -771,6 +776,10 @@ final class ImageGenState: ObservableObject {
         options.sampler = d.sampler
         options.width = d.size
         options.height = d.size
+        // 高清重绘在不同族上的支持情况没逐一验证过，换模型时一律关掉，
+        // 免得「换了个模型，出图尺寸突然变成两倍、时间翻倍」这种莫名其妙的体感。
+        options.hiresScale = 0
+        options.scheduler = ""
         options.align(multiple: m.family.sizeMultiple)
     }
 
@@ -967,6 +976,10 @@ final class ImageGenState: ObservableObject {
 
     @Published var toastOK: String?
 
+    /// 首次用某套权重时的编译开销提示。不提示的话，用户会把一次性的 309 秒
+    /// 当成「这个应用很慢」，而真实稳态是 153 秒。
+    @Published var warmupNote: String?
+
     /// 本次会话中发生过「镜像拒绝 → 直连兜底」的文件名，用于在界面上如实说明走了哪条路。
     @Published var noteMirrorFallback: String?
 
@@ -1020,6 +1033,9 @@ final class ImageGenState: ObservableObject {
         a += ["--sampling-method", options.sampler]
         if !options.scheduler.isEmpty { a += ["--scheduler", options.scheduler] }
         if options.hiresScale > 1 {
+            // --hires 是独立的开关，只给 --hires-scale 完全不生效（实测输出仍是首轮尺寸、
+            // 日志里只有一个采样阶段）。这一点在 --help 里是分开两行写的，很容易漏。
+            a += ["--hires"]
             // 目标尺寸给 0，让引擎按 --hires-scale 自己算，避免我这边换算错对齐粒度。
             a += ["--hires-scale", String(format: "%.2f", options.hiresScale)]
             a += ["--hires-denoising-strength", String(format: "%.2f", options.hiresStrength)]
@@ -1046,6 +1062,7 @@ final class ImageGenState: ObservableObject {
         error = nil
         progress = 0
         liveStepSec = 0
+        warmupNote = nil
         let m = selected
         guard let bin = runtimePath ?? ImgRuntime.binaryPath() else {
             error = "找不到生图运行时 sd-cli。请重新构建应用（./build.sh），或在「运行时」卡片里点安装。"
@@ -1236,7 +1253,15 @@ final class ImageGenState: ObservableObject {
             progress = 1
             UserDefaults.standard.set(dir.path, forKey: lastRunKey)
             let per = liveStepSec > 0 ? liveStepSec : (options.steps > 0 ? elapsed / Double(options.steps) : 0)
-            if per > 0 { measured = (px: options.width, secPerStep: per) }
+            // 首次用一套新权重要现场编译 Metal kernel，实测同一配置首跑 309 s、次跑 153 s。
+            // 这一跑既不能拿来算「每步耗时」（会把 ETA 估成两倍），也不该当成常态展示。
+            let warmKey = "mm.imgen.warmed.\(selectedID)"
+            let firstRun = !UserDefaults.standard.bool(forKey: warmKey)
+            if firstRun { UserDefaults.standard.set(true, forKey: warmKey) }
+            if per > 0 && !firstRun { measured = (px: options.width, secPerStep: per) }
+            if firstRun {
+                warmupNote = "这套权重是首次运行，含 Metal kernel 编译，这次耗时不代表常态（实测同配置首跑 309s / 次跑 153s）。再跑一次即可看到真实速度。"
+            }
             status = "完成 · \(String(format: "%.1f", elapsed))s · \(files.count) 张 · \(String(format: "%.1f", per))s/步"
             return
         }
