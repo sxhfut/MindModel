@@ -334,6 +334,13 @@ struct Rail: View {
                     .font(.system(size: 11)).foregroundStyle(.secondary)
                 Text("可用预算 \(String(format: "%.0f", s.budgetGB)) GB")
                     .font(.system(size: 11)).foregroundStyle(T.accent)
+                // 构建时间戳。build.sh 会先删掉 .app 再重建，而正在运行的进程仍持有旧代码，
+                // 于是「新加的功能看不到」几乎总是因为看的是旧窗口。把构建时间摆在界面上，
+                // 一眼就能判断窗口里的到底是不是最新的那一份。
+                Text("构建 \(BuildStamp.text)")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.tertiary)
+                    .help("应用包的最后修改时间。若比你刚编译的时间早，说明这个窗口是旧实例，退出重开即可。")
             }
             .padding(.horizontal, 14)
             .padding(.bottom, 16)

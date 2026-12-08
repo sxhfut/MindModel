@@ -43,3 +43,17 @@ enum LabInfo {
         return "\(short) (\(build))"
     }
 }
+
+
+/// 应用包的构建时间，用于区分「窗口里的旧实例」与「磁盘上的新构建」。
+enum BuildStamp {
+    static let text: String = {
+        let exe = Bundle.main.executableURL ?? Bundle.main.bundleURL
+        let d = (try? exe.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+            ?? (try? Bundle.main.bundleURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+            ?? Date()
+        let f = DateFormatter()
+        f.dateFormat = "MM-dd HH:mm"
+        return f.string(from: d)
+    }()
+}
