@@ -639,6 +639,13 @@ final class StreamDownloader: NSObject, URLSessionDataDelegate {
     var received: Int64 = 0
     var total: Int64 = 0
     var error: Error?
+    /// 最后一次响应的 HTTP 状态码。0 表示还没拿到响应。
+    /// 必须显式记录：镜像对「内容政策拒绝」的仓库回的是 **403 + 一段 64 字节的文字**，
+    /// 而 body 本身会正常走完 dataTask，不记录状态码就会把「被拒绝」当成「下完了」，
+    /// 最后只在校验阶段报「体积不符」，真实原因完全看不见。
+    var statusCode: Int = 0
+    /// 非 2xx 响应的正文（截断保存）。镜像的拒绝理由就写在这里面。
+    var bodyText: String = ""
     var onComplete: (() -> Void)?
     private var fh: FileHandle?
     private weak var task: URLSessionDataTask?
@@ -682,6 +689,13 @@ final class StreamDownloader: NSObject, URLSessionDataDelegate {
                     didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         self.task = dataTask
         if let http = response as? HTTPURLResponse {
+            statusCode = http.statusCode
+            // 4xx/5xx：不建文件、不写盘。服务器回的是一段说明文字（镜像拒绝时是 64 字节），
+            // 若照常落盘，会在磁盘上留下一个「看起来下好了」的假文件。
+            if http.statusCode >= 400 {
+                completionHandler(.allow)   // 仍读完 body，好把拒绝理由取出来
+                return
+            }
             if let r = http.value(forHTTPHeaderField: "Content-Range"),
                let last = r.split(separator: "/").last, let t = Int64(last) {
                 total = t
@@ -713,6 +727,14 @@ final class StreamDownloader: NSObject, URLSessionDataDelegate {
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         armStallWatchdog()   // 每收到一块数据就重置停滞计时
+        if statusCode >= 400 {
+            // 错误响应体：只留前 512 字节做诊断，不写进目标文件
+            if bodyText.utf8.count < 512,
+               let s = String(data: data, encoding: .utf8) {
+                bodyText += s
+            }
+            return
+        }
         do { try fh?.write(contentsOf: data) } catch { self.error = error }
         received += Int64(data.count)
         onProgress(received, total)
@@ -724,6 +746,42 @@ final class StreamDownloader: NSObject, URLSessionDataDelegate {
         try? fh?.close()
         fh = nil
         if let err { self.error = err }
+        // HTTP 层错误优先于网络错误上报：状态码是判断「镜像内容政策拒绝」的唯一依据，
+        // 网络错误信息（如 -1011）会把 403 这个事实盖掉。
+        if statusCode >= 400 {
+            self.error = MSError.httpStatus(statusCode, body: bodyText)
+        }
         onComplete?()
+    }
+}
+
+/// 下载层的结构化错误。`code` 保留 HTTP 状态码，方便调用方按 403 做「镜像→直连」回退，
+/// 而不必去解析 `localizedDescription` 的字符串。
+enum MSError {
+    case httpStatus(Int, body: String)
+
+    var statusCode: Int {
+        if case let .httpStatus(s, _) = self { return s }
+        return 0
+    }
+
+    static func asNSError(_ s: Int, body: String) -> NSError {
+        let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        let detail = trimmed.isEmpty ? "" : "：\(String(trimmed.prefix(160)))"
+        return NSError(domain: "MS", code: s,
+                       userInfo: [NSLocalizedDescriptionKey: "服务器返回 HTTP \(s)\(detail)"])
+    }
+}
+
+extension MSError: Error {}
+
+extension MSError: LocalizedError {
+    var errorDescription: String? {
+        if case let .httpStatus(s, body) = self {
+            let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
+            let detail = trimmed.isEmpty ? "" : "：\(String(trimmed.prefix(160)))"
+            return "服务器返回 HTTP \(s)\(detail)"
+        }
+        return nil
     }
 }

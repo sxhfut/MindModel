@@ -149,6 +149,12 @@ struct ImgComponent: Identifiable, Equatable {
     /// 落盘用的文件名。仓库里叫 lora.safetensors 这种泛名时，本地改成有意义的
     /// 名字——它同时是提示词 <lora:名:权重> 里的「名」。
     var localName: String? = nil
+    /// 本机产物：由别的组件在本机合并/转换得到，不存在于任何仓库。
+    /// 这类组件不能下载，也不该参与「体积对不上」的校验——`bytes` 只是合并目标的估计值。
+    var localArtifact: Bool = false
+    /// 只作合并原料的 LoRA：要被融进权重，但生成时**不能**再挂进提示词。
+    /// 若不加这个区分，「彻底版」条目会在 --lora-model-dir 与 <lora:...> 上重复施加一次。
+    var mergeInputOnly: Bool = false
 
     var fileName: String { localName ?? (path as NSString).lastPathComponent }
 
@@ -164,6 +170,11 @@ struct ImgComponent: Identifiable, Equatable {
             let e = ProcessInfo.processInfo.environment["HF_ENDPOINT"] ?? ""
             return e.isEmpty ? host : e.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         }
+        /// 回退源。去审查类仓库是 MindModel 的立身之本，而 hf-mirror 会以
+        /// 「This repository is unavailable under this site's content policy」
+        /// 直接 403 掉它们（实测：同一文件镜像 403 / 64 字节，官方直连 200 / 6.3 MB/s）。
+        /// 所以镜像失败时必须有直连兜底，否则这个功能在镜像源下完全不可用。
+        var fallback: Source { self == .mirror ? .direct : .mirror }
     }
 
     func remoteURL(_ src: Source = .mirror) -> URL {
@@ -179,6 +190,23 @@ struct ImgComponent: Identifiable, Equatable {
 
 /// 一个完整的生图模型 = 若干组件的固定组合。组件分开了就没法出图，
 /// 所以清单以「整套」为单位，而不是以文件为单位。
+/// 本机合并配方：把某个源模型上的 LoRA 融进去噪器权重，产出一个「彻底版」独立 GGUF。
+///
+/// 为什么要这么做：社区的去审查产物基本都以 LoRA 形式发布，生成时要在提示词里挂
+/// `<lora:名:权重>` 才生效，换提示词、换模型、换工具就全丢。合并进权重之后，
+/// 去审查是**权重本身**的属性，不依赖任何触发词，也不怕以后换前端。
+///
+/// sd.cpp 的 `-M convert` 支持这条路：源码里 `has_active_loras()` 为真时会把整个模型
+/// 载入内存、应用 LoRA、再导出（src/convert.cpp）。
+struct ImgMerge: Equatable {
+    /// 提供去噪器权重（以及共用编码器/VAE）的源模型 id
+    let sourceModelID: String
+    /// 融合强度。不要随手写 1.0：作者发布「已合并版」时用的强度才是基准，
+    /// 例如 MOSS 去审查 LoRA 的 merge_info.json 写的是 0.8（checkpoint 1750）。
+    /// 强度不同，画面风格与「过不过度」差别很明显。
+    var loraScale: Double = 1.0
+}
+
 struct ImgModel: Identifiable, Equatable {
     let id: String
     let title: String
@@ -187,6 +215,8 @@ struct ImgModel: Identifiable, Equatable {
     let license: String
     let licenseNote: String
     let components: [ImgComponent]
+    /// 非空表示这套权重不是下载来的，而是由 `sourceModelID` + 一个 LoRA 在本机合并而成。
+    var merge: ImgMerge? = nil
     /// 这套东西为什么值得/不值得下。要写事实，不写营销话术。
     let note: String
     /// 依据来源（仓库或作者自测），供核对。
@@ -207,10 +237,15 @@ struct ImgModel: Identifiable, Equatable {
         return d
     }
 
+    /// 生成时真正要挂的 LoRA。合并原料（`mergeInputOnly`）不算——它已经在权重里了。
+    var runtimeLora: ImgComponent? {
+        components.first { $0.role == .lora && !$0.mergeInputOnly }
+    }
+
     /// 挂在提示词里的 LoRA 引用。sd.cpp 的 --lora-model-dir 只是解析目录，
     /// 不写 <lora:名:权重> 就完全不生效（实测无任何 LoRA 日志）。
     var loraTrigger: String? {
-        guard let l = components.first(where: { $0.role == .lora }) else { return nil }
+        guard let l = runtimeLora else { return nil }
         let base = (l.fileName as NSString).deletingPathExtension
         return "<lora:\(base):1.0>"
     }
@@ -328,6 +363,47 @@ enum ImgCatalog {
             commercialUse: true,
             stepsOverride: 8,
             cfgOverride: 1.0),
+
+        // ── MOSS-Image 去审查（本机合并成独立权重）────────────────────────
+        // 这条不是「下载」，是「原料 + 配方」：把社区 LoRA 按作者强度融进去噪器，
+        // 产出不依赖任何提示词的独立 GGUF。合并两步走（f16 → 8 位），原因见 mergeModel。
+        ImgModel(
+            id: "moss-sft-uncensored-merged-q8",
+            title: "MOSS-Image SFT 去审查 · 权重已合并 Q8_0",
+            family: .mossSFT,
+            tier: .weightTuned,
+            license: "Apache-2.0",
+            licenseNote: "可商用",
+            components: [
+                ImgComponent(role: .diffusion,
+                             repo: "local/merge",
+                             path: "MOSS-Image-SFT-Q8_0-CF-Merged.gguf",
+                             bytes: 5_634_063_456,
+                             localArtifact: true),
+                ImgComponent(role: .textEncoder,
+                             repo: "unsloth/Qwen3.5-9B-GGUF",
+                             path: "Qwen3.5-9B-Q4_K_M.gguf",
+                             bytes: 5_680_522_464),
+                ImgComponent(role: .vae,
+                             repo: "Comfy-Org/MOSS-Image",
+                             path: "vae/flux2-vae.safetensors",
+                             bytes: 336_211_292),
+                ImgComponent(role: .tokenizer,
+                             repo: "OpenMOSS-Team/MOSS-Image-Base",
+                             path: "tokenizer/tokenizer.json",
+                             bytes: 19_989_325),
+                // 合并原料。生成时不再挂进提示词——它已经融在权重里了。
+                ImgComponent(role: .lora,
+                             repo: "axiomofmind/Moss-image-nsfw-uncensored-lora",
+                             path: "MOSS-Image-NSFW-Uncensored-LoRA-ComfyUI.safetensors",
+                             bytes: 74_379_592,
+                             localName: "moss-nsfw-uncensored.safetensors",
+                             mergeInputOnly: true),
+            ],
+            merge: ImgMerge(sourceModelID: "moss-sft-q4", loraScale: 0.8),
+            note: "社区去审查 LoRA（axiomofmind，504 个适配张量 / 252 层）按作者强度 0.8 融进去噪器，导出独立 GGUF——去审查是权重本身的属性，不写触发词也生效，换前端/换提示词都不会丢。必须落在 8 位：同种子逐像素比对，Q8_0 相对原版差异 16.46（与运行时挂 LoRA 的 16.36 一致），Q6_K 掉到 13.35，Q4_K 只剩 2.08——4 位档的量化步长比 LoRA 增量大，效果被整段抹平。代价是比 Q4_K 多约 2.3 GB。作者另附推荐触发词 moss_xvstyle，合并版不依赖它。",
+            evidence: "作者 merge_info.json：source=OpenMOSS-Team/MOSS-Image-SFT、lora_scale=0.8、checkpoint 1750/2000、adapter_tensors=504、validation 30 步 / guidance 3.0 / 1024²。本机实测：sd-cli -M convert 两步法，退出码 0；融合版可直接出图，逐像素差异见 note。",
+            commercialUse: true),
 
         // ── Qwen-Image 2.1 ────────────────────────────────────────────────
         ImgModel(
@@ -537,7 +613,35 @@ enum ImgRuntime {
     /// （GGUF 的预期体积是 HF API 报告的近似值，允许少量误差，但截断的下载必须能被识别）。
     static func isReady(_ c: ImgComponent, model: ImgModel) -> Bool {
         guard let n = installedSize(c, model: model) else { return false }
+        // 本机产物没有可供对账的官方体积：`bytes` 只是个估计值，允许一半的偏差，
+        // 只用来拦住「convert 写到一半就被杀掉」留下的半截文件。
+        if c.localArtifact { return n > 0 && n >= Int64(Double(c.bytes) * 0.5) }
         return n >= Int64(Double(c.bytes) * 0.9)
+    }
+
+    /// 本机合并产物的落盘位置。和源模型同目录——共用编码器与 VAE 才不会各存一份。
+    static func mergedOutput(_ m: ImgModel) -> URL? {
+        guard let c = m.components.first(where: { $0.localArtifact }) else { return nil }
+        return modelDir(m).appendingPathComponent(c.fileName)
+    }
+
+    /// 合并产物的预期体积（只用于展示与「半截文件」判定）。
+    static func mergeTargetBytes(_ m: ImgModel) -> Int64 {
+        m.components.first(where: { $0.localArtifact })?.bytes ?? 0
+    }
+
+    /// 从权重文件名推 sd.cpp 的量化档位名。llama.cpp 的 `Q4_K_M` 是「混合档」的命名习惯，
+    /// ggml 里只有 `Q4_K` 一种类型，所以 M / S 后缀一律折到主档。
+    static func quantTag(_ fileName: String) -> String? {
+        let u = fileName.uppercased()
+        let table: [(String, String)] = [
+            ("Q8_0", "q8_0"), ("Q6_K", "q6_K"), ("Q5_K", "q5_K"),
+            ("Q4_K", "q4_K"), ("Q3_K", "q3_K"), ("Q2_K", "q2_K"),
+        ]
+        for (needle, tag) in table where u.contains(needle) { return tag }
+        if u.contains("F16") || u.contains("BF16") { return "f16" }
+        // 认不出来就不传 --type，让 sd.cpp 沿用源文件的类型，而不是猜一个可能爆内存的档位
+        return nil
     }
 
     static func readyCount(_ m: ImgModel) -> Int {
@@ -558,6 +662,14 @@ struct ImgOptions: Equatable {
     var cfg = 3.0
     var seed = 42          // 负值表示每次随机
     var sampler = "euler"
+    /// 空串 = 用引擎默认调度器。sd.cpp 的 sigma 调度（karras / exponential / ays）
+    /// 会改变噪声在各步的分配，对「细节有没有被摊平」影响很大，必须能选。
+    var scheduler = ""
+    /// 高清重绘（hires fix）倍率，0 表示关闭。做法是先在首轮尺寸构图，
+    /// 再把 latent 放大、用较低强度重新去噪一遍补细节——这是「细节发软」的正解，
+    /// 比单纯把步数拉满更有效，因为细节来自第二遍的额外采样，不是来自更多步。
+    var hiresScale: Double = 0
+    var hiresStrength: Double = 0.5
     var batch = 1
     var negative = ""
 
@@ -662,10 +774,42 @@ final class ImageGenState: ObservableObject {
         options.align(multiple: m.family.sizeMultiple)
     }
 
+    /// 画质诊断。细节发软几乎总能在参数里找到确定原因，所以不写「建议提高质量」
+    /// 这种废话，而是逐条指出当前设置踩了哪个坑、代价多少。
+    var qualityNotes: [String] {
+        var out: [String] = []
+        let native = 1024
+        if options.hiresScale <= 1 && options.width < 768 {
+            out.append("边长 \(options.width) 低于这套模型的训练分辨率（\(native)）。DiT 在分布外尺寸上会丢掉高频结构，画面必然发软——这是目前最可能的原因，且与步数无关。")
+        }
+        if options.hiresScale <= 1 && options.steps < 20 {
+            out.append("步数 \(options.steps) 偏少。去掉蒸馏的模型在 20 步以下常留下未收敛的糊斑；30 步是本族默认。")
+        }
+        if options.cfg < 2.0 {
+            out.append("引导 \(String(format: "%.1f", options.cfg)) 偏低会让画面「自由发挥」，对细节是负作用。本族默认 3.0。")
+        }
+        // 实测否决：karras 在这族模型上会毁图——768²/20 步跑出来结构整个消失，
+        // 只剩一片灰泥。它的「细节指数」反而飙升，因为指标是高频/对比度比值，
+        // 对比度塌陷会把比值虚抬。这正是「看指标会被骗、必须看图」的例子。
+        if !options.scheduler.isEmpty && options.scheduler != "discrete" {
+            out.append("调度器 \(options.scheduler) 在 MOSS 这族上没有验证过。实测 karras 会直接毁图（结构消失、灰泥感），不要因为它「看起来更锐」就采用。")
+        }
+        if options.sampler == "euler" && options.steps < 20 {
+            out.append("euler 在低步数下细节收敛慢。实测同尺寸同步数下 dpm++2m 的砌石/路面纹理明显更清楚。")
+        }
+        return out
+    }
+
+    /// 采样器白名单。sd.cpp 支持二十多种，但在这族模型上验证过的只有两个：
+    /// euler（引擎默认，稳定）、dpm++2m（实测同尺寸同步数下细节明显更好）。
+    /// 剩下的一律不列——列出来就等于暗示它可用，而没验证过的东西不该给用户。
+    static let samplers = ["euler", "dpm++2m"]
+
     /// 三档预设。不做的代价是可预期的：默认 1024²/30 步在这台机器上是 10 分钟，
     /// 用户第一次试就会以为坏了。
     enum Preset: String, CaseIterable {
-        case draft = "草稿 512"
+        // 预设标签必须诚实：512 只能看构图，不能看细节。
+        case draft = "草稿 512（仅构图）"
         case standard = "标准 768"
         case fine = "精修 1024"
         var size: Int {
@@ -720,6 +864,8 @@ final class ImageGenState: ObservableObject {
         var lastBytes: Int64 = 0
         var lastTime = Date()
         for c in m.components {
+            // 本机产物不从任何仓库下载——它由 mergeModel 现场合并出来。
+            if c.localArtifact { continue }
             if let r = restrictTo, r.id != c.id { continue }
             if onlyMissing && ImgRuntime.isReady(c, model: m) { continue }
             if Task.isCancelled { return }
@@ -727,46 +873,85 @@ final class ImageGenState: ObservableObject {
                 self.dlLabel = "\(c.role.label) · \(c.fileName)"
                 self.dlProgress[c.id] = 0
             }
-            let host = (ImgComponent.Source(rawValue: self.dlSource) ?? .mirror).effectiveHost
-            let src = ImgComponent.Source(rawValue: self.dlSource) ?? .mirror
-            let meta = await HFMeta.fetch(repo: c.repo, host: host)[c.path]
-            do {
-                let target = c.role == .lora ? loraDir : dir
-                let saved = try await MSDownload.download(url: c.remoteURL(src), saveName: c.fileName, to: target) { recv, total in
-                    Task { @MainActor in
-                        let frac = total > 0 ? min(1, Double(recv) / Double(total)) : 0
-                        self.dlProgress[c.id] = frac
-                        let now = Date()
-                        let dt = now.timeIntervalSince(lastTime)
-                        if dt > 0.8 {
-                            let bps = Double(recv - lastBytes) / dt
-                            self.dlSpeed = String(format: "%.1f MB/s", bps / 1_048_576)
-                            lastBytes = recv
-                            lastTime = now
-                        }
+            let preferred = ImgComponent.Source(rawValue: self.dlSource) ?? .mirror
+            // 顺序：首选源 → 另一个源。只有当首选是镜像、且失败属于「镜像以内容政策拒绝」
+            // 时才真的切直连；其它错误（断网、磁盘满）切源没有意义，只会掩盖原因。
+            var ok = false
+            var failure: String? = nil
+            for src in [preferred, preferred.fallback] {
+                if Task.isCancelled { return }
+                if src != preferred {
+                    // 换源必须换一份干净的目标文件：镜像拒绝时若留下 64 字节的
+                    // 假文件，直连会带 Range 续传接在它后面，得到一个既不属于任何一方
+                    // 的坏文件——体积对不上，而且下次还会被判成「已下载」。
+                    try? FileManager.default.removeItem(at: targetFile(c, model: m, dir: dir, loraDir: loraDir))
+                    await MainActor.run {
+                        self.dlStatus[c.id] = "镜像拒绝，已切官方直连…"
+                        self.dlProgress[c.id] = 0
+                        self.noteMirrorFallback = c.fileName
                     }
                 }
-                await MainActor.run {
-                    self.dlStatus[c.id] = "校验中…"
-                }
-                if let bad = await Self.verify(c, at: saved, meta: meta) {
+                let host = src.effectiveHost
+                let meta = await HFMeta.fetch(repo: c.repo, host: host)[c.path]
+                do {
+                    let saved = try await MSDownload.download(url: c.remoteURL(src), saveName: c.fileName,
+                                                             to: c.role == .lora ? loraDir : dir) { recv, total in
+                        Task { @MainActor in
+                            let frac = total > 0 ? min(1, Double(recv) / Double(total)) : 0
+                            self.dlProgress[c.id] = frac
+                            let now = Date()
+                            let dt = now.timeIntervalSince(lastTime)
+                            if dt > 0.8 {
+                                let bps = Double(recv - lastBytes) / dt
+                                self.dlSpeed = String(format: "%.1f MB/s", bps / 1_048_576)
+                                lastBytes = recv
+                                lastTime = now
+                            }
+                        }
+                    }
+                    await MainActor.run {
+                        self.dlStatus[c.id] = "校验中…"
+                    }
+                    if let bad = await Self.verify(c, at: saved, meta: meta) {
+                        // 体积对不上也可能是镜像拒了但回了 200（罕见）。判据：回退是否值得。
+                        if src == .mirror && Self.looksRefused(saved, expect: c.bytes) {
+                            failure = "镜像返回的内容被拒绝或截断（\(bad)）"
+                            continue
+                        }
+                        await MainActor.run {
+                            self.dlProgress[c.id] = nil
+                            self.dlStatus[c.id] = nil
+                            self.error = "\(c.fileName) 校验失败：\(bad)。已保留文件，请重新下载该组件。"
+                            self.dlLabel = ""
+                        }
+                        return
+                    }
+                    await MainActor.run {
+                        self.dlProgress[c.id] = 1
+                        self.dlStatus[c.id] = nil
+                        self.diskTick += 1
+                    }
+                    ok = true
+                    break
+                } catch {
+                    if src == .mirror && Self.isPolicyRefusal(error) {
+                        failure = error.localizedDescription
+                        continue
+                    }
                     await MainActor.run {
                         self.dlProgress[c.id] = nil
                         self.dlStatus[c.id] = nil
-                        self.error = "\(c.fileName) 校验失败：\(bad)。已保留文件，请重新下载该组件。"
+                        self.error = "下载 \(c.fileName) 失败：\(error.localizedDescription)"
                         self.dlLabel = ""
                     }
                     return
                 }
-                await MainActor.run {
-                    self.dlProgress[c.id] = 1
-                    self.dlStatus[c.id] = nil
-                    self.diskTick += 1
-                }
-            } catch {
+            }
+            if !ok {
                 await MainActor.run {
                     self.dlProgress[c.id] = nil
-                    self.error = "下载 \(c.fileName) 失败：\(error.localizedDescription)"
+                    self.dlStatus[c.id] = nil
+                    self.error = "下载 \(c.fileName) 失败：\(failure ?? "未知原因")"
                     self.dlLabel = ""
                 }
                 return
@@ -782,6 +967,36 @@ final class ImageGenState: ObservableObject {
 
     @Published var toastOK: String?
 
+    /// 本次会话中发生过「镜像拒绝 → 直连兜底」的文件名，用于在界面上如实说明走了哪条路。
+    @Published var noteMirrorFallback: String?
+
+    /// 组件应该落到哪个文件。换源清文件时要用，逻辑必须与 `localURL` 完全一致。
+    private func targetFile(_ c: ImgComponent, model m: ImgModel, dir: URL, loraDir: URL) -> URL {
+        (c.role == .lora ? loraDir : dir).appendingPathComponent(c.fileName)
+    }
+
+    /// 镜像的内容政策拒绝。判据是 HTTP 403 —— 这是本次实测拿到的确凿信号
+    /// （`content-length: 64`，正文为「This repository is unavailable under this site's content policy.」）。
+    /// 404 不在此列：那通常是路径写错，切直连也一样错。
+    nonisolated static func isPolicyRefusal(_ error: Error) -> Bool {
+        let ns = error as NSError
+        if ns.domain == "MS" && ns.code == 403 { return true }
+        // 兜底：某些网络栈会重新包装错误，状态码只留在描述里
+        let d = ns.localizedDescription
+        return d.contains("HTTP 403") || d.lowercased().contains("content policy")
+    }
+
+    /// 校验失败是否属于「镜像给了个假文件」。真被拒绝时正文是一段几十字节的英文说明，
+    /// 与权重差了六七个数量级；体积不符又不小，那就是下载被截断，切源没意义。
+    nonisolated static func looksRefused(_ url: URL, expect: Int64) -> Bool {
+        guard expect > 0 else { return false }
+        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+        let sz = (attrs?[.size] as? Int64) ?? 0
+        guard sz > 0 else { return true }   // 0 字节：直接当拒绝
+        // 小于期望体积的 1%，或绝对小于 64 KB，都按「回了一段说明文字」处理
+        return Double(sz) < Double(expect) * 0.01 || sz < 65_536
+    }
+
     // MARK: 生成
 
     /// 组装命令行。参数名与 sd-cli 的 --help 一一对应，不做任何猜测性映射。
@@ -791,7 +1006,7 @@ final class ImageGenState: ObservableObject {
             guard let flag = c.role.flag else { continue }
             a += [flag, ImgRuntime.localURL(c, model: m).path]
         }
-        if m.components.contains(where: { $0.role == .lora }) {
+        if m.runtimeLora != nil {
             // LoRA 是目录语义（--lora-model-dir 会加载目录下全部 LoRA），不接受单文件路径。
             a += ["--lora-model-dir", ImgRuntime.modelDir(m).appendingPathComponent("loras").path]
         }
@@ -803,6 +1018,16 @@ final class ImageGenState: ObservableObject {
         a += ["--steps", "\(options.steps)"]
         a += ["--cfg-scale", String(format: "%.2f", options.cfg)]
         a += ["--sampling-method", options.sampler]
+        if !options.scheduler.isEmpty { a += ["--scheduler", options.scheduler] }
+        if options.hiresScale > 1 {
+            // 目标尺寸给 0，让引擎按 --hires-scale 自己算，避免我这边换算错对齐粒度。
+            a += ["--hires-scale", String(format: "%.2f", options.hiresScale)]
+            a += ["--hires-denoising-strength", String(format: "%.2f", options.hiresStrength)]
+            // 第二遍步数取首轮的六成：细节补齐不需要重跑全程，
+            // 但也不能太少——低强度下步数不足会留下去噪不干净的糊斑。
+            let hi = max(8, Int(Double(options.steps) * 0.6))
+            a += ["--hires-steps", "\(hi)"]
+        }
         a += ["-s", "\(options.seed)"]
         if options.batch > 1 { a += ["-b", "\(options.batch)"] }
         if offloadToCPU { a += ["--offload-to-cpu"] }
@@ -828,7 +1053,12 @@ final class ImageGenState: ObservableObject {
         }
         let missing = m.components.filter { !ImgRuntime.isReady($0, model: m) }
         guard missing.isEmpty else {
-            error = "还缺 \(missing.count) 个组件：\(missing.map { $0.role.label }.joined(separator: "、"))"
+            // 「还没合并」与「还没下载」是两回事，报错必须分开说，否则用户会去重复下载。
+            if m.merge != nil, let art = missing.first(where: { $0.localArtifact }) {
+                error = "这套的 \(art.role.label) 还是本机合并产物，尚未生成。请先在清单里点「合并生成权重」。"
+            } else {
+                error = "还缺 \(missing.count) 个组件：\(missing.map { $0.role.label }.joined(separator: "、"))"
+            }
             return
         }
         let stamp = Int(Date().timeIntervalSince1970)
@@ -1030,6 +1260,229 @@ final class ImageGenState: ObservableObject {
         status = "已取消"
     }
 
+    // MARK: 合并（把 LoRA 融进权重)
+
+    /// 合并是 IO + 计算都很重的一步：整个去噪器要被读进内存、逐个张量加 delta、再写盘。
+    /// 实测（M5 Max / 128 GB，MOSS-Image-SFT，379 个张量、内存里 9.61 GB）：
+    /// 载入 1 秒、导出 43 秒（Q4_K）、75 秒（由 f16 再量化）。
+    ///
+    /// 必须**两步**：先合到 f16，再量化。一步到位把 LoRA 直接合进 Q4_K 会被重新量化吃掉。
+    /// 同一随机种子、同一提示词的逐像素平均绝对差（相对 SFT 原版）实测：
+    ///   运行时挂 LoRA（基准）16.36 ／ 合到 f16 16.77 ／ Q8_0 16.46 ／ Q6_K 13.35 ／ Q4_K **2.08**
+    /// 也就是说 4 位档下这个 LoRA 的效果几乎完全消失（delta 幅度小于 Q4_K 的量化步长），
+    /// 而 8 位档完整保留。所以合并产物的默认落点是 Q8_0，代价是比 Q4_K 多约 2.3 GB。
+    @Published var merging = false
+    @Published var mergeLog = ""
+    @Published var mergeSeconds = 0
+    /// 当前处在两步里的哪一步，界面上要看得见，否则 3 分钟的黑屏很像卡死。
+    @Published var mergeStage = ""
+    private var mergeProc: Process?
+    private var mergeTimer: Timer?
+    private var mergeOut: URL?
+    private var mergeTmp: URL?
+    private var mergeWant: Int64 = 0
+    private var mergeQuant = "f16"
+    private var mergeBin = ""
+    /// 当前这一步跑完后要做的事。用属性而不是嵌套函数：嵌套函数被逃逸闭包捕获后，
+    /// Swift 会要求函数体里所有 self 成员都写显式 self，写起来比状态机还绕。
+    private var mergeNext: ((Int32) -> Void)?
+
+    func mergeModel(_ m: ImgModel) {
+        guard !merging, !running else { return }
+        error = nil
+        mergeLog = ""
+        guard let recipe = m.merge else { return }
+        guard let bin = runtimePath ?? ImgRuntime.binaryPath() else {
+            error = "找不到生图运行时 sd-cli。请重新构建应用（./build.sh）。"
+            return
+        }
+        guard let src = ImgCatalog.all.first(where: { $0.id == recipe.sourceModelID }),
+              let srcDiff = src.components.first(where: { $0.role == .diffusion }) else {
+            error = "清单里找不到合并源模型 \(recipe.sourceModelID)。"
+            return
+        }
+        guard let lora = m.components.first(where: { $0.mergeInputOnly }) else {
+            error = "这套清单条目没有登记合并用的 LoRA。"
+            return
+        }
+        // 原料必须齐。缺哪个就直说，不要「跑一半才发现」。
+        let srcPath = ImgRuntime.localURL(srcDiff, model: src)
+        let loraPath = ImgRuntime.localURL(lora, model: src)
+        guard ImgRuntime.isReady(srcDiff, model: src) else {
+            error = "合并源 \(src.title) 的去噪器还没下载完，先把它下齐再合并。"
+            return
+        }
+        guard ImgRuntime.isReady(lora, model: src) else {
+            error = "合并原料 LoRA 还没下载完（\(lora.fileName)）。"
+            return
+        }
+        guard let out = ImgRuntime.mergedOutput(m) else {
+            error = "这套清单条目缺少本机产物文件名。"
+            return
+        }
+        // 最终落点的量化档位由产物的文件名决定（例如 …-CF-Merged-Q8_0.gguf）。
+        // 4 位档装不住 LoRA 的增量（实测 2.08，几乎归零），所以清单里只提供 8 位产物；
+        // 万一有人把文件名写成 Q4_K，这里也不拦——但必须在日志里把实测结论摆出来。
+        let quant = ImgRuntime.quantTag(out.lastPathComponent) ?? "f16"
+        let tmp = ImgRuntime.modelDir(m).appendingPathComponent("merge-intermediate-f16.gguf")
+        let want = ImgRuntime.mergeTargetBytes(m)
+        // 旧的产物与中间件先删：convert 直接写目标文件，留着旧文件会让「这次失败」
+        // 看起来像成功（体积还在）。
+        try? FileManager.default.removeItem(at: out)
+        try? FileManager.default.removeItem(at: tmp)
+
+        merging = true
+        mergeSeconds = 0
+        mergeStage = "第一步 / 共两步：合并到 f16"
+        mergeBin = bin
+        mergeOut = out
+        mergeTmp = tmp
+        mergeWant = want
+        mergeQuant = quant
+        mergeLog = """
+        合并开始（强度 \(String(format: "%.2f", recipe.loraScale))）
+        源去噪器 \(srcDiff.fileName)
+        原料 LoRA \(lora.fileName)
+        最终产物 \(out.lastPathComponent)（\(quant)）
+        中间件  merge-intermediate-f16.gguf，约 9.5 GB，完成后自动删除
+
+        """
+
+        mergeTimer?.invalidate()
+        mergeTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
+            Task { @MainActor in self.mergeSeconds += 1 }
+        }
+
+        // 第一步：把 LoRA 合进 f16 权重。为什么非要 f16 中转——直接把 LoRA 合进 4 位权重，
+        // 加完 delta 立刻被重新量化，增量小于量化步长就会被整段抹平（实测图像差异 2.08，
+        // 几乎与没合一个样）。f16 有足够裕度把 delta 存下来，再量化才不会丢。
+        mergeLog += "[1/2] 合并 → f16\n"
+        mergeNext = { [weak self] code in self?.afterMergeToF16(code) }
+        startConvert(["-M", "convert",
+                      "--diffusion-model", srcPath.path,
+                      "-p", "<lora:\(loraPath.path):\(String(format: "%.2f", recipe.loraScale))>",
+                      "--type", "f16",
+                      "-o", tmp.path])
+    }
+
+    private func fileSize(_ url: URL) -> Int64 {
+        let a = try? FileManager.default.attributesOfItem(atPath: url.path)
+        return (a?[.size] as? Int64) ?? 0
+    }
+
+    private func startConvert(_ args: [String]) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: mergeBin)
+        p.arguments = args
+        var env = ProcessInfo.processInfo.environment
+        env["TMPDIR"] = mergeOut?.deletingLastPathComponent().path ?? NSTemporaryDirectory()
+        p.environment = env
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = pipe
+        mergeProc = p
+        pipe.fileHandleForReading.readabilityHandler = { [weak self] fh in
+            let d = fh.availableData
+            if d.isEmpty { fh.readabilityHandler = nil; return }
+            guard let s = String(data: d, encoding: .utf8) else { return }
+            Task { @MainActor in
+                guard let self else { return }
+                self.mergeLog += s
+                if self.mergeLog.count > 60_000 { self.mergeLog = String(self.mergeLog.suffix(40_000)) }
+            }
+        }
+        p.terminationHandler = { [weak self] proc in
+            Task { @MainActor in
+                guard let self else { return }
+                pipe.fileHandleForReading.readabilityHandler = nil
+                self.mergeProc = nil
+                let next = self.mergeNext
+                self.mergeNext = nil
+                next?(proc.terminationStatus)
+            }
+        }
+        do {
+            try p.run()
+        } catch {
+            pipe.fileHandleForReading.readabilityHandler = nil
+            mergeProc = nil
+            mergeNext = nil
+            // 注意不能用 `error = ...`：catch 里的 `error` 是那个不可变的隐式变量。
+            self.error = "合并进程启动失败：\(error.localizedDescription)"
+            stopMerge(removeOutputs: true)
+        }
+    }
+
+    private func afterMergeToF16(_ code: Int32) {
+        guard let tmp = mergeTmp, fileSize(tmp) > 0, code == 0 else {
+            let tail = mergeLog.split(separator: "\n").suffix(8).joined(separator: "\n")
+            error = "第一步（合并到 f16）失败（退出码 \(code)）：\n\(tail)"
+            stopMerge(removeOutputs: true)
+            return
+        }
+        mergeLog += "\n[1/2] 完成，中间件 \(ByteCountFormatter.string(fromByteCount: fileSize(tmp), countStyle: .file))\n"
+        // 第二步：按目标档位量化。8 位档实测完整保留 LoRA 效果（16.46 / 基准 16.36），
+        // 6 位档保留约八成（13.35），4 位档归零（2.08）。
+        mergeStage = "第二步 / 共两步：量化为 \(mergeQuant)"
+        mergeLog += "[2/2] 量化 f16 → \(mergeQuant)\n"
+        var args = ["-M", "convert", "--diffusion-model", tmp.path]
+        if mergeQuant != "f16" { args += ["--type", mergeQuant] }
+        if let out = mergeOut { args += ["-o", out.path] }
+        mergeNext = { [weak self] c in self?.finaliseMerge(c) }
+        startConvert(args)
+    }
+
+    private func finaliseMerge(_ code: Int32) {
+        guard let out = mergeOut else {
+            stopMerge(removeOutputs: false)
+            return
+        }
+        let tmpOut = mergeTmp
+        let want = mergeWant
+        stopMerge(removeOutputs: false)
+        if let t = tmpOut { try? FileManager.default.removeItem(at: t) }
+        // 判定以产物为准：失败时 convert 也可能留下半截文件，所以退出码与体积都要过。
+        let got = fileSize(out)
+        let okSize = got > 0 && (want <= 0 || got >= Int64(Double(want) * 0.5))
+        if code == 0 && okSize {
+            diskTick += 1
+            toastOK = "已合并出 \(out.lastPathComponent)（\(ByteCountFormatter.string(fromByteCount: got, countStyle: .file))），这套不依赖任何触发词"
+            mergeLog += "\n=== 完成：\(out.path)\n"
+        } else if code == 0 {
+            error = "合并进程正常退出，但产物体积异常（\(got) 字节）。已删除半成品，请重试。"
+            try? FileManager.default.removeItem(at: out)
+        } else {
+            let tail = mergeLog.split(separator: "\n").suffix(8).joined(separator: "\n")
+            error = "合并失败（退出码 \(code)）：\n\(tail)"
+            try? FileManager.default.removeItem(at: out)
+        }
+    }
+
+    /// 收尾：停表、清状态。`removeOutputs` 为真时连中间件与目标文件一起删——
+    /// 半截的 GGUF 留在磁盘上最容易被当成「已经有了」，下次生成会莫名其妙地崩。
+    private func stopMerge(removeOutputs: Bool) {
+        merging = false
+        mergeStage = ""
+        mergeProc = nil
+        mergeNext = nil
+        mergeTimer?.invalidate()
+        mergeTimer = nil
+        if removeOutputs {
+            if let t = mergeTmp { try? FileManager.default.removeItem(at: t) }
+            if let o = mergeOut { try? FileManager.default.removeItem(at: o) }
+        }
+    }
+
+    func cancelMerge() {
+        mergeProc?.terminate()
+        // 取消后中间件必须删掉：9.5 GB 的半成品留在磁盘上，用户既不知道它是什么，
+        // 也没法用它出图。
+        if let t = mergeTmp { try? FileManager.default.removeItem(at: t) }
+        stopMerge(removeOutputs: false)
+        if let o = mergeOut { try? FileManager.default.removeItem(at: o) }
+        mergeLog += "\n=== 已取消\n"
+    }
+
     /// 打开本次生成的目录（在 Finder 里看原图比在应用里缩放看更靠谱）。
     func revealOutputs() {
         guard let d = outputs.first?.deletingLastPathComponent() else { return }
@@ -1069,6 +1522,51 @@ extension ImageGenState {
                 let first = self.outputs.first?.path ?? "-"
                 let e = self.error?.replacingOccurrences(of: "\n", with: " ⏎ ") ?? "-"
                 print("MM_IMG_RESULT \(ok ? "OK" : "FAIL") model=\(m.id) files=\(self.outputs.count) path=\(first) elapsed=\(String(format: "%.1f", self.elapsed))s error=\(e)")
+                fflush(stdout)
+                if exitWhenDone { exit(ok ? 0 : 1) }
+            }
+        }
+    }
+}
+
+// MARK: - 无人值守合并（本机把 LoRA 融进权重）
+
+extension ImageGenState {
+    /// 与界面共用同一个 `mergeModel`，只多了一个「跑完退出并打印结果」的观察者。
+    /// 合并的成功判据不看退出码，看「产物真的躺在磁盘上且体积对得上」——
+    /// 与界面里的判定保持一致，避免自测说通了、界面其实还是红的。
+    func autoMerge(modelID: String, exitWhenDone: Bool, timeout: Double = 900) {
+        guard let m = ImgCatalog.all.first(where: { $0.id == modelID }) else {
+            print("MM_MERGE_RESULT NOTFOUND \(modelID)")
+            fflush(stdout)
+            if exitWhenDone { exit(2) }
+            return
+        }
+        guard m.merge != nil else {
+            print("MM_MERGE_RESULT NO_RECIPE \(m.id)")
+            fflush(stdout)
+            if exitWhenDone { exit(2) }
+            return
+        }
+        select(m)
+        print("MM_MERGE_START \(m.id) ready=\(ImgRuntime.readyCount(m))/\(m.components.count)")
+        fflush(stdout)
+        mergeModel(m)
+
+        let deadline = Date().addingTimeInterval(timeout)
+        Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { t in
+            Task { @MainActor in
+                if self.merging && Date() < deadline { return }
+                t.invalidate()
+                if self.merging { self.cancelMerge() }
+                let out = ImgRuntime.mergedOutput(m)
+                let exists = out.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+                let ok = self.error == nil && exists
+                let e = self.error?.replacingOccurrences(of: "\n", with: " ⏎ ") ?? "-"
+                let size = out.flatMap { u -> Int64? in
+                    (try? FileManager.default.attributesOfItem(atPath: u.path))?[.size] as? Int64
+                } ?? 0
+                print("MM_MERGE_RESULT \(ok ? "OK" : "FAIL") model=\(m.id) path=\(out?.path ?? "-") bytes=\(size) elapsed=\(self.mergeSeconds)s error=\(e)")
                 fflush(stdout)
                 if exitWhenDone { exit(ok ? 0 : 1) }
             }

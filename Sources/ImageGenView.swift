@@ -107,6 +107,17 @@ struct ImageGenView: View {
                     }
                 }
             }
+            // 去审查仓库是这个应用的立身之本，而国内镜像会以「内容政策」直接拒绝它们。
+            // 这条提示是必须的：否则用户只看到「体积不符」，会以为是文件坏了或网络差。
+            if let f = st.noteMirrorFallback {
+                HStack(alignment: .top, spacing: 7) {
+                    Image(systemName: "arrow.triangle.branch")
+                        .font(.system(size: 11)).foregroundStyle(T.warn)
+                    Text("\(f)：国内镜像以内容政策拒绝了该仓库（HTTP 403），已自动改走 HuggingFace 官方直连。去审查类仓库普遍如此，属预期行为。")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
             ForEach(ImgCatalog.all) { m in
                 modelRow(m)
             }
@@ -140,6 +151,11 @@ struct ImageGenView: View {
                         Button(isSel ? "已选" : "用这套") { st.select(m) }
                             .buttonStyle(.bordered).controlSize(.small)
                             .disabled(isSel)
+                    } else if m.merge != nil {
+                        // 这套的去噪器不可能下载——只能下原料。按钮语义必须跟着改，
+                        // 否则「下载整套」会让人一直等一个永远不会出现的文件。
+                        Button("下载合并原料") { st.select(m); st.downloadAll(m) }
+                            .buttonStyle(.borderedProminent).controlSize(.small)
                     } else {
                         Button("下载整套") { st.select(m); st.downloadAll(m) }
                             .buttonStyle(.borderedProminent).controlSize(.small)
@@ -155,7 +171,8 @@ struct ImageGenView: View {
                             Image(systemName: ImgRuntime.isReady(c, model: m) ? "checkmark.circle.fill" : "circle.dashed")
                                 .font(.system(size: 10))
                                 .foregroundStyle(ImgRuntime.isReady(c, model: m) ? T.good : Color.secondary)
-                            Text("\(c.role.label) \(c.sizeText)").font(.system(size: 11))
+                            Text(c.localArtifact ? "\(c.role.label) \(c.sizeText)（本机）" : "\(c.role.label) \(c.sizeText)")
+                                .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
                             if let p = st.dlProgress[c.id], p < 1 {
                                 Text(String(format: "%.0f%%", p * 100)).font(.system(size: 11, weight: .semibold))
@@ -165,9 +182,12 @@ struct ImageGenView: View {
                                     .foregroundStyle(T.warn)
                             }
                         }
-                        .help("\(c.repo)/\(c.path)")
+                        .help(c.localArtifact ? "本机合并产物，不存在于任何仓库" : "\(c.repo)/\(c.path)")
                     }
                     Spacer()
+                }
+                if m.merge != nil {
+                    mergeBar(m)
                 }
                 if isSel {
                     Text(m.evidence).font(.system(size: 11)).foregroundStyle(.tertiary)
@@ -176,6 +196,57 @@ struct ImageGenView: View {
             }
             .contentShape(Rectangle())
             .onTapGesture { st.select(m) }
+        }
+    }
+
+    /// 合并入口。「彻底版」这套权重没有现成 GGUF，只能由原料在本机合出来，
+    /// 所以下载齐原料后还要单独一步——不能假装它是一次下载。
+    private func mergeBar(_ m: ImgModel) -> some View {
+        let art = m.components.first { $0.localArtifact }
+        let inputs = m.components.filter { !$0.localArtifact }
+        let inputsReady = inputs.allSatisfy { ImgRuntime.isReady($0, model: m) }
+        let done = art.map { ImgRuntime.isReady($0, model: m) } ?? false
+        let hasRuntime = st.runtimePath != nil || ImgRuntime.binaryPath() != nil
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: done ? "checkmark.seal.fill" : "arrow.triangle.merge")
+                    .font(.system(size: 11))
+                    .foregroundStyle(done ? T.good : T.accent)
+                Text(done
+                     ? "本机产物已就绪：\(art?.fileName ?? "")"
+                     : "这套没有现成 GGUF：要由原料在本机合并（两步，约 3–4 分钟，中途临时占用约 9.5 GB）")
+                    .font(.system(size: 11)).foregroundStyle(done ? Color.secondary : T.accent)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                if st.merging {
+                    ProgressView().controlSize(.small)
+                    Text(st.mergeStage).font(.system(size: 11)).foregroundStyle(T.accent).lineLimit(1)
+                    Text("\(st.mergeSeconds)s").font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                    Button("取消") { st.cancelMerge() }.controlSize(.small)
+                } else if done {
+                    Button("重新合并") { st.mergeModel(m) }
+                        .buttonStyle(.bordered).controlSize(.small)
+                        .disabled(!hasRuntime || !inputsReady)
+                } else {
+                    Button("合并生成权重") { st.select(m); st.mergeModel(m) }
+                        .buttonStyle(.borderedProminent).controlSize(.small)
+                        .disabled(!hasRuntime || !inputsReady)
+                }
+            }
+            if st.merging || !st.mergeLog.isEmpty {
+                ScrollView {
+                    Text(st.mergeLog)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(height: 110)
+                .padding(6)
+                .background(RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color.primary.opacity(0.04)))
+            }
         }
     }
 
@@ -190,7 +261,12 @@ struct ImageGenView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("「\(m.title)」还缺 \(missing.count) 个组件，下载完整套后这里会出现出图参数")
                         .font(.system(size: 13, weight: .medium))
-                    Text(missing.map { "\($0.role.label)：\($0.repo)/\($0.path)　\($0.sizeText)" }.joined(separator: "\n"))
+                    Text(missing.map {
+                        // 本机产物没有仓库路径可给，硬写一个 local/merge 只会误导。
+                        $0.localArtifact
+                            ? "\($0.role.label)：本机合并产物（尚未生成，见清单里的「合并生成权重」）"
+                            : "\($0.role.label)：\($0.repo)/\($0.path)　\($0.sizeText)"
+                    }.joined(separator: "\n"))
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)
@@ -296,6 +372,35 @@ struct ImageGenView: View {
                         }
                     }
                     stepperField("张数", value: $st.options.batch, step: 1)
+                    HStack(spacing: 5) {
+                        Text("采样").font(.system(size: 12)).foregroundStyle(.secondary)
+                        if s.snapshot {
+                            numChip(st.options.sampler, width: 84)
+                        } else {
+                            Picker("", selection: $st.options.sampler) {
+                                // 只列实测过或同族的常用项，不做全量堆砌：
+                                // 调度器/采样器组合里有一半在这族模型上没验证过。
+                                ForEach(ImageGenState.samplers, id: \.self) { v in
+                                    Text(v).tag(v)
+                                }
+                            }
+                            .labelsHidden().controlSize(.small).frame(width: 104)
+                        }
+                    }
+                    if s.snapshot {
+                        HStack(spacing: 4) {
+                            Image(systemName: st.options.hiresScale > 1 ? "checkmark.square.fill" : "square")
+                                .font(.system(size: 11))
+                            Text("高清重绘").font(.system(size: 12))
+                        }
+                    } else {
+                        Toggle("高清重绘", isOn: Binding(
+                            get: { st.options.hiresScale > 1 },
+                            set: { st.options.hiresScale = $0 ? 2.0 : 0 }
+                        ))
+                        .toggleStyle(.checkbox).font(.system(size: 12))
+                        .help("先按当前尺寸构图，再把 latent 放大 2 倍、用 0.5 强度重绘一遍补细节。比单纯加步数更能加细节，代价约多一半时间。")
+                    }
                     if s.snapshot {
                         HStack(spacing: 4) {
                             Image(systemName: st.offloadToCPU ? "checkmark.square.fill" : "square")
@@ -325,6 +430,25 @@ struct ImageGenView: View {
                     Spacer()
                     Text("尺寸需为 \(st.selected.family.sizeMultiple) 的倍数（该族 latent 对齐要求）")
                         .font(.system(size: 11)).foregroundStyle(.tertiary)
+                }
+
+                // 画质诊断：把「这张为什么会发软」直接说在参数旁边，
+                // 而不是让人反复调种子碰运气。
+                if !st.qualityNotes.isEmpty && !st.running {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(st.qualityNotes, id: \.self) { n in
+                            HStack(alignment: .top, spacing: 6) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.system(size: 10)).foregroundStyle(T.warn)
+                                Text(n).font(.system(size: 11)).foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(T.warn.opacity(0.08)))
                 }
 
                 if st.running || st.progress > 0 {

@@ -2964,6 +2964,14 @@ struct MindModelApp: App {
                             state.img.autoRun(modelID: m, prompt: p, exitWhenDone: ex, preset: ps)
                         }
                     }
+                    // 无人值守合并：MM_MERGE=<模型 id> 启动即跑「LoRA → 权重」的两步合并。
+                    // 合并要 3–4 分钟且中途要吃 9.5 GB，靠手点界面验证太慢，也难复现。
+                    if let m = ProcessInfo.processInfo.environment["MM_MERGE"], !m.isEmpty {
+                        let ex = ProcessInfo.processInfo.environment["MM_MERGE_EXIT"] == "1"
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                            state.img.autoMerge(modelID: m, exitWhenDone: ex)
+                        }
+                    }
                     // 自动化视觉回归：MM_SNAPSHOT=<path> 时把当前界面离屏渲染成 PNG 后退出。
                     // 不依赖窗口焦点与录屏权限，CI 里也能跑。
                     if let out = ProcessInfo.processInfo.environment["MM_SNAPSHOT"] {
