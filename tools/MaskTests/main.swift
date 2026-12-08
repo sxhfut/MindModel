@@ -276,6 +276,63 @@ do {
     check(v.strokes.isEmpty, "clearAll 清空全部")
 }
 
+// MARK: - 8. 框选工具
+
+section("框选工具（拖一个矩形，一次成块）")
+do {
+    let v = MaskEditorView(frame: NSRect(x: 0, y: 0, width: 100, height: 100))
+    v.image = solidPNG(w: 100, h: 100) { _, _ in (128, 128, 128) }
+    v.tool = .rect
+    v.brushRadius = 0.06
+    var callbacks = 0
+    v.onChange = { _ in callbacks += 1 }
+
+    func ev(_ type: NSEvent.EventType, _ p: NSPoint) -> NSEvent {
+        NSEvent.mouseEvent(with: type, location: p, modifierFlags: [], timestamp: 0,
+                           windowNumber: 0, context: nil, eventNumber: 0,
+                           clickCount: 1, pressure: 1)!
+    }
+
+    v.mouseDown(with: ev(.leftMouseDown, NSPoint(x: 20, y: 80)))
+    check(v.strokes.isEmpty, "框选按下时不立刻落遮罩（避免半成品）")
+    check(v.draggingRect != nil, "拖拽状态已建立")
+
+    v.mouseDragged(with: ev(.leftMouseDragged, NSPoint(x: 80, y: 20)))
+    // 视图原点左下：从 (20,80) 到 (80,20)，归一化后是 x 0.2…0.8、y 0.2…0.8
+    if let b = v.draggingRect {
+        check(abs(b.minX - 0.2) < 0.01 && abs(b.minY - 0.2) < 0.01
+              && abs(b.width - 0.6) < 0.01 && abs(b.height - 0.6) < 0.01,
+              "预览框归一化正确", "得到 \(b)")
+    } else {
+        check(false, "拖拽中应存在预览框")
+    }
+
+    v.mouseUp(with: ev(.leftMouseUp, NSPoint(x: 80, y: 20)))
+    check(!v.strokes.isEmpty, "松手后落下一组笔画", "笔画数 \(v.strokes.count)")
+    check(callbacks == 1, "松手只触发一次 onChange", "回调 \(callbacks) 次")
+    check(v.draggingRect == nil, "松手后清空预览框")
+
+    // 落下的笔画必须真的铺满那个矩形
+    if let data = MaskRenderer.png(strokes: v.strokes, size: CGSize(width: 200, height: 200)) {
+        let g = grayPixels(data)!
+        var white = 0
+        for y in 40..<160 where g.v(100, y) > 127 { white += 1 }   // x=0.5 竖线穿过矩形
+        check(white > 110, "框内中心竖线基本全白", "200 高里命中 \(white) 行")
+        var outside = 0
+        for y in 0..<200 where y < 30 || y > 170 {
+            if g.v(100, y) > 127 { outside += 1 }
+        }
+        check(outside == 0, "框外（留边距）无白色", "越界 \(outside) 行")
+    }
+
+    // 极小的误触不应落遮罩
+    let before = v.strokes.count
+    v.mouseDown(with: ev(.leftMouseDown, NSPoint(x: 50, y: 50)))
+    v.mouseDragged(with: ev(.leftMouseDragged, NSPoint(x: 50.2, y: 50.2)))
+    v.mouseUp(with: ev(.leftMouseUp, NSPoint(x: 50.2, y: 50.2)))
+    check(v.strokes.count == before, "误触（框小于 0.5%）不产生遮罩")
+}
+
 // MARK: - 汇总
 
 print("\n———————————————")

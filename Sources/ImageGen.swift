@@ -86,11 +86,13 @@ enum ImgFamily: String {
     /// 采样器则来自本机实测（同种子、同提示词、中心 256² 原生裁切的细节指数）：
     /// 768²/20 步下 euler 0.083 → dpm++2m 0.147（+77%）；
     /// 1024²/30 步下 euler 0.100 → dpm++2m 0.145（+45%），耗时 328s vs 324s 基本持平。
-    /// 所以 MOSS 两族直接用 dpm++2m。Qwen 两族没做过同样对照，仍用引擎默认 euler。
+    /// Qwen-21 也已实测（768²/23 步，cfg 5.0，种子 42）：euler 0.0447 → dpm++2m 0.0524（+17%），
+    /// 且更快（531.6s → 475.6s）。所以 Qwen-21 也改 dpm++2m。
+    /// Qwen-1.0 族仍未做对照，保留引擎默认 euler。
     var defaults: (steps: Int, cfg: Double, sampler: String, size: Int) {
         switch self {
         case .mossBase, .mossSFT: return (30, 3.0, "dpm++2m", 1024)
-        case .qwen21: return (35, 5.0, "euler", 1024)
+        case .qwen21: return (35, 5.0, "dpm++2m", 1024)
         case .qwen21Turbo: return (8, 1.0, "euler", 1024)
         case .qwen1: return (20, 2.5, "euler", 1024)
         }
@@ -793,6 +795,8 @@ final class ImageGenState: ObservableObject {
     @Published var maskStrokes: [MaskStroke] = []
     /// 笔刷半径，归一化（相对底图宽度）。0.06 画在 1024 图上约 61 px。
     @Published var brushRadius: CGFloat = 0.06
+    /// 画布工具：画笔（自由涂）或框选（拖一个矩形，一次成块）。
+    @Published var maskTool: MaskTool = .brush
     /// 去噪强度。sd.cpp 默认 0.75。这是改图的唯一「力度」旋钮：
     /// 太低改不动（残影还在），太高等于几乎重画整幅。
     @Published var strength: Double = 0.75
@@ -925,6 +929,10 @@ final class ImageGenState: ObservableObject {
     /// MOSS-Image 实测 512² 为 3.0 s/步、1024² 为 19.4 s/步（相差 6.5 倍），
     /// 换算指数按实测拟合约 2.7 次方——接近注意力/线性的混合代价，不是线性的 2 倍。
     @Published var measured: (px: Int, secPerStep: Double)? = nil
+    /// `measured` 是哪套权重测出来的。**必须记**：不同族的每步耗时差好几倍
+    /// （实测 MOSS 768² ≈ 6.8 s/步，Qwen-21 768² ≈ 20.7 s/步，差 3 倍），
+    /// 拿 MOSS 的实测值去估 Qwen 的耗时，会把 8 分钟说成 2.5 分钟。
+    @Published var measuredModelID: String?
     /// 本次运行中引擎最近报告的每步秒数（来自进度行的 s/it）。
     @Published var liveStepSec: Double = 0
 
@@ -950,8 +958,10 @@ final class ImageGenState: ObservableObject {
     }
 
     /// 按实测值外推到当前尺寸的预计耗时（秒）。没有实测值时返回 nil，界面不显示估算。
+    /// 只有「实测值来自当前这套权重」时才给估算，跨模型外推是错的（见 measuredModelID）。
     var estimatedSeconds: Double? {
-        guard let m = measured, m.secPerStep > 0, options.width > 0 else { return nil }
+        guard let m = measured, m.secPerStep > 0, options.width > 0,
+              measuredModelID == selectedID else { return nil }
         let ratio = Double(options.width) / Double(m.px)
         return m.secPerStep * Double(options.steps) * pow(ratio, 2.7) * Double(max(1, options.batch))
     }
@@ -1572,7 +1582,10 @@ final class ImageGenState: ObservableObject {
             let warmKey = "mm.imgen.warmed.\(selectedID)"
             let firstRun = !UserDefaults.standard.bool(forKey: warmKey)
             if firstRun { UserDefaults.standard.set(true, forKey: warmKey) }
-            if per > 0 && !firstRun { measured = (px: options.width, secPerStep: per) }
+            if per > 0 && !firstRun {
+                measured = (px: options.width, secPerStep: per)
+                measuredModelID = selectedID
+            }
             if firstRun {
                 warmupNote = "这套权重是首次运行，含 Metal kernel 编译，这次耗时不代表常态（实测同配置首跑 309s / 次跑 153s）。再跑一次即可看到真实速度。"
             }
@@ -1862,7 +1875,8 @@ extension ImageGenState {
     /// `MM_IMG=<模型 id>` 启动即真跑一次出图，结果打印成一行定界文本。
     /// 存在的理由：出图问题（权重不匹配、日志里才有的报错）在界面上表现为「一直转圈」，
     /// 光靠点界面既慢又不可复现。这条通路与界面走的是同一套 arguments / 同一套解析。
-    func autoRun(modelID: String, prompt: String, exitWhenDone: Bool, preset: String? = nil, timeout: Double = 1800) {
+    func autoRun(modelID: String, prompt: String, exitWhenDone: Bool, preset: String? = nil,
+                 sampler: String? = nil, timeout: Double = 1800) {
         guard let m = ImgCatalog.byID(modelID) ?? ImgCatalog.all.first(where: { $0.id == modelID }) else {
             print("MM_IMG_RESULT NOTFOUND \(modelID)")
             fflush(stdout)
@@ -1872,6 +1886,13 @@ extension ImageGenState {
         select(m)
         if let ps = preset, let p = Preset.allCases.first(where: { $0.rawValue.hasPrefix(ps) }) {
             apply(p, for: m)
+        }
+        // 采样器必须在 apply(preset) 之后覆盖：预设不碰采样器，但族默认值会把它重置，
+        // 顺序反了就等于没设（对照实验最容易在这里出假结果）。
+        if let s = sampler, !s.isEmpty {
+            options.sampler = s
+            print("MM_IMG_SAMPLER \(s)")
+            fflush(stdout)
         }
         self.prompt = prompt
         print("MM_IMG_START \(m.id) ready=\(ImgRuntime.readyCount(m))/\(m.components.count)")

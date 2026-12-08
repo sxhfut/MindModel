@@ -176,6 +176,13 @@ enum ImgDiff {
 
 // MARK: - 画布
 
+/// 画布工具。框选不是「画笔的替代」而是补足：涂一整块招牌、一段文字、一件衣服，
+/// 拖一个矩形比反复涂抹快得多，也不会涂漏边角。
+enum MaskTool: String, CaseIterable {
+    case brush = "画笔"
+    case rect = "框选"
+}
+
 /// 在底图上涂抹遮罩的画布。
 ///
 /// 为什么自己写 NSView 而不用 SwiftUI Canvas + DragGesture：
@@ -186,6 +193,7 @@ struct MaskCanvas: NSViewRepresentable {
     var image: NSImage?
     @Binding var strokes: [MaskStroke]
     var brushRadius: CGFloat
+    var tool: MaskTool = .brush
     /// 显示用：把遮罩区染成半透明红，方便对准要改的地方
     var showOverlay: Bool = true
 
@@ -200,10 +208,11 @@ struct MaskCanvas: NSViewRepresentable {
     func updateNSView(_ v: MaskEditorView, context: Context) {
         v.image = image
         v.brushRadius = brushRadius
+        v.tool = tool
         v.showOverlay = showOverlay
         // 正在画的时候不能回灌 strokes：SwiftUI 的更新可能带着上一帧的数组回来，
         // 会把当前这一笔截断（表现为画到一半突然断开）。
-        if v.current == nil && v.strokes != strokes {
+        if v.current == nil && v.draggingRect == nil && v.strokes != strokes {
             v.strokes = strokes
         }
         v.needsDisplay = true
@@ -214,11 +223,15 @@ final class MaskEditorView: NSView {
     var image: NSImage?
     var strokes: [MaskStroke] = []
     var brushRadius: CGFloat = 0.06
+    var tool: MaskTool = .brush
     var showOverlay = true
     var onChange: (([MaskStroke]) -> Void)?
 
     /// 正在画的那一笔。外部（updateNSView）读取它，判断能不能把 strokes 回灌下来。
     private(set) var current: MaskStroke?
+    /// 框选拖拽中的起止点（归一化）。非 nil 表示正在拖框。
+    private(set) var draggingRect: CGRect?
+    private var rectStart: CGPoint?
 
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -298,10 +311,33 @@ final class MaskEditorView: NSView {
         let border = NSBezierPath(rect: r)
         border.lineWidth = 1
         border.stroke()
+
+        // 框选拖拽中的预览框。虚线是为了和「已经涂好的遮罩」区分开：
+        // 实线红块是「已经生效的区域」，虚线框是「松开后才会生效的区域」。
+        if let b = draggingRect {
+            let box = CGRect(x: r.minX + b.minX * r.width,
+                             y: r.maxY - (b.minY + b.height) * r.height,
+                             width: b.width * r.width,
+                             height: b.height * r.height)
+            let p = NSBezierPath(rect: box)
+            p.lineWidth = 1
+            p.setLineDash([5, 3], count: 2, phase: 0)
+            NSColor.white.withAlphaComponent(0.9).setStroke()
+            p.stroke()
+            NSColor.systemRed.withAlphaComponent(0.18).setFill()
+            box.fill()
+        }
     }
 
     override func mouseDown(with e: NSEvent) {
         guard let p = normalized(convert(e.locationInWindow, from: nil)) else { return }
+        if tool == .rect {
+            // 框选：按下只记起点，松手才落遮罩（中途取消不会留下半成品）
+            rectStart = p
+            draggingRect = CGRect(x: p.x, y: p.y, width: 0, height: 0)
+            needsDisplay = true
+            return
+        }
         current = MaskStroke(points: [p], radius: brushRadius)
         strokes.append(current!)
         onChange?(strokes)
@@ -309,6 +345,13 @@ final class MaskEditorView: NSView {
     }
 
     override func mouseDragged(with e: NSEvent) {
+        if tool == .rect {
+            guard let s = rectStart, let p = normalized(convert(e.locationInWindow, from: nil)) else { return }
+            draggingRect = CGRect(x: min(s.x, p.x), y: min(s.y, p.y),
+                                  width: abs(p.x - s.x), height: abs(p.y - s.y))
+            needsDisplay = true
+            return
+        }
         guard var c = current else { return }
         guard let p = normalized(convert(e.locationInWindow, from: nil)) else { return }
         // 快速拖动时事件点数有限，这里不插值也能连成线（NSBezierPath 会连线），
@@ -332,6 +375,16 @@ final class MaskEditorView: NSView {
     }
 
     override func mouseUp(with e: NSEvent) {
+        if tool == .rect {
+            defer { rectStart = nil; draggingRect = nil; needsDisplay = true }
+            guard let b = draggingRect, b.width > 0.005, b.height > 0.005 else { return }
+            // 半径取小值：框选要的是「整块实心」，笔刷半径只在边缘起柔化作用。
+            // 半径过大反而会让遮罩溢出框外，改到不该改的地方。
+            let radius = min(max(brushRadius * 0.4, 0.008), 0.02)
+            strokes += MaskStroke.fill(rect: b, radius: radius)
+            onChange?(strokes)
+            return
+        }
         current = nil
     }
 

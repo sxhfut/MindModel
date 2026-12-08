@@ -362,7 +362,8 @@ struct ImageGenView: View {
                 } else {
                     MaskCanvas(image: st.editImage,
                                strokes: $st.maskStrokes,
-                               brushRadius: st.brushRadius)
+                               brushRadius: st.brushRadius,
+                               tool: st.maskTool)
                         .frame(height: 340)
                         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                         .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -373,11 +374,27 @@ struct ImageGenView: View {
                 }
 
                 HStack(spacing: 12) {
-                    Text("笔刷").font(.system(size: 12)).foregroundStyle(.secondary)
+                    // 工具切换放最左：它是「怎么涂」的先决选择，比笔刷大小更靠前
+                    if s.snapshot {
+                        HStack(spacing: 6) {
+                            ForEach(MaskTool.allCases, id: \.self) { t in
+                                Text(t.rawValue)
+                                    .font(.system(size: 12, weight: st.maskTool == t ? .semibold : .regular))
+                                    .foregroundStyle(st.maskTool == t ? T.accent : Color.primary.opacity(0.6))
+                            }
+                        }
+                    } else {
+                        Picker("", selection: $st.maskTool) {
+                            ForEach(MaskTool.allCases, id: \.self) { t in Text(t.rawValue).tag(t) }
+                        }
+                        .pickerStyle(.segmented).labelsHidden().frame(width: 120).controlSize(.small)
+                    }
+                    Text(st.maskTool == .brush ? "笔刷" : "边缘")
+                        .font(.system(size: 12)).foregroundStyle(.secondary)
                     if s.snapshot {
                         numChip("\(Int(st.brushRadius * 1000))‰", width: 60)
                     } else {
-                        Slider(value: $st.brushRadius, in: 0.015...0.18).frame(width: 120)
+                        Slider(value: $st.brushRadius, in: 0.015...0.18).frame(width: 110)
                         Text("\(Int(st.brushRadius * 1000))‰").font(.system(size: 11, design: .monospaced))
                             .foregroundStyle(.secondary).frame(width: 40, alignment: .leading)
                     }
@@ -385,7 +402,7 @@ struct ImageGenView: View {
                     if s.snapshot {
                         numChip(String(format: "%.2f", st.strength), width: 48)
                     } else {
-                        Slider(value: $st.strength, in: 0.25...0.95).frame(width: 140)
+                        Slider(value: $st.strength, in: 0.25...0.95).frame(width: 130)
                         Text(String(format: "%.2f", st.strength)).font(.system(size: 11, design: .monospaced))
                             .foregroundStyle(.secondary).frame(width: 34, alignment: .leading)
                     }
