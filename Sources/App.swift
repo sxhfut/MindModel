@@ -676,13 +676,27 @@ final class AppState: ObservableObject {
 
     /// 拉一次远端模型清单，合并进「已装」列表（仅 OpenAI 兼容端点需要：
     /// 那些模型不在 Ollama 的 manifests 里）。
-    @Published var remoteModels: [String: [String]] = [:]
+    @Published var remoteModels: [String: [BackendModelInfo]] = [:]
 
     func refreshRemoteModels(_ e: BackendEndpoint) {
         Task {
             do {
                 let ms = try await LLMBackend(e).listModels()
-                await MainActor.run { self.remoteModels[e.id] = ms.map(\.id) }
+                await MainActor.run {
+                    let chatable = ms.filter { $0.chatCapable }
+                    let ids = chatable.map(\.id)
+                    self.remoteModels[e.id] = ms
+                    self.backendHealth[e.id] = chatable.count == ms.count
+                        ? "✓ \(ms.count) 个模型 · \(e.kind.label)"
+                        : "✓ \(chatable.count)/\(ms.count) 个可对话 · \(e.kind.label)"
+                    // 清单是异步拉回来的：切后端那一刻还看不到模型名，
+                    // chatModel 会被清空。这里补一次回填，否则用户要手动再选。
+                    if e.id == self.activeBackendID, self.chatModel.isEmpty,
+                       let first = ids.first {
+                        self.chatModel = first
+                        if self.agentModel.isEmpty { self.agentModel = first }
+                    }
+                }
             } catch {
                 await MainActor.run { self.backendHealth[e.id] = "✗ \(error.localizedDescription)" }
             }
@@ -2368,8 +2382,9 @@ final class AppState: ObservableObject {
         // 选中的是 OpenAI 兼容端点时，可对话模型来自那个端点的 /v1/models，
         // 而不是 Ollama 的 manifests —— 这些模型不在本机 Ollama 里。
         if let e = backends.first(where: { $0.id == activeBackendID }), e.kind == .openAICompat {
-            return (remoteModels[e.id] ?? []).map { name in
-                InstalledModel(name: name, sizeGB: 0, engine: e.label, quant: "MLX", modified: "—")
+            return (remoteModels[e.id] ?? []).filter { $0.chatCapable }.map { m in
+                InstalledModel(name: m.id, sizeGB: 0, engine: e.label,
+                               quant: m.detail, modified: "—")
             }
         }
         return installed.filter { m in

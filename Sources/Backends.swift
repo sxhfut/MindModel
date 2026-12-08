@@ -263,6 +263,9 @@ struct BackendModelInfo: Identifiable, Equatable {
     var id: String
     var sizeGB: Double
     var detail: String
+    /// 能不能对话。oMLX 的 /v1/models 会把 TTS、VAD、embedding 一起列出来，
+    /// 不筛掉的话它们会出现在对话页的模型下拉里，一选就报错。
+    var chatCapable: Bool = true
 }
 
 enum BackendError: LocalizedError {
@@ -900,7 +903,16 @@ struct LLMBackend {
             let list = o["data"] as? [[String: Any]] ?? []
             return list.compactMap { m in
                 guard let n = m["id"] as? String else { return nil }
-                return BackendModelInfo(id: n, sizeGB: 0, detail: "MLX / OpenAI 兼容")
+                // oMLX 会额外给 model_type / max_model_len；没有就按名字猜
+                let t = (m["model_type"] as? String) ?? ""
+                let ctx = (m["max_model_len"] as? NSNumber)?.intValue ?? 0
+                var detail = t.isEmpty ? "OpenAI 兼容" : t
+                if ctx > 0 { detail += " · \(ctx / 1024)K" }
+                let lower = n.lowercased()
+                let nonChat = t == "audio_tts" || t == "audio_asr" || t == "embedding"
+                    || lower.contains("tts") || lower.contains("vad")
+                    || lower.contains("whisper") || lower.contains("embedding")
+                return BackendModelInfo(id: n, sizeGB: 0, detail: detail, chatCapable: !nonChat)
             }
         }
     }
