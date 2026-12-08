@@ -18,14 +18,20 @@ extension MaskStroke {
     /// 存在的理由是**无人值守验证**：直接塞一段现成的遮罩 PNG 会绕过 MaskRenderer，
     /// 而遮罩渲染本身正是要验的东西（坐标翻转、半径换算、单点/多点分支）。
     /// 走这里的话，验证跑的是和真实画笔完全相同的渲染路径。
+    ///
+    /// 行距必须由半径反推，不能直接按 `rows` 等分：笔刷是圆头描边，
+    /// 行距一旦超过笔刷直径就会扫成条纹而不是实心块（单元测试实测覆盖率只有 51.4%）。
+    /// 所以 `rows` 只当「最少行数」，真正行数按 `radius*2*0.6` 的步长向上取。
     static func fill(rect r: CGRect, radius: CGFloat = 0.025, rows: Int = 14) -> [MaskStroke] {
-        guard r.width > 0, r.height > 0, rows > 0 else { return [] }
-        // 行距必须小于笔刷直径，否则扫出来是有缝的条纹而不是实心块。
-        let step = r.height / CGFloat(rows)
+        guard r.width > 0, r.height > 0, radius > 0 else { return [] }
+        let maxStep = radius * 2 * 0.6          // 留 40% 重叠，杜绝缝隙
+        let needed = max(1, Int(ceil(r.height / maxStep)))
+        let n = max(needed, max(1, rows))
+        let step = r.height / CGFloat(n)
         var out: [MaskStroke] = []
-        // 横向步长取半个半径，保证线条连续（renderer 是连线描边，点稀了会成虚线）。
-        let dx = max(0.004, radius * 0.5)
-        for i in 0..<rows {
+        // 横向步长取半个半径，保证线条连续（renderer 是连线描边，点稀了会成虚线）
+        let dx = max(0.002, radius * 0.5)
+        for i in 0..<n {
             let y = r.minY + step * (CGFloat(i) + 0.5)
             var pts: [CGPoint] = []
             let leftToRight = i % 2 == 0
@@ -156,7 +162,12 @@ enum ImgDiff {
             if m[o] > 127 { sumIn += d; nIn += 1 } else { sumOut += d; nOut += 1 }
             i += 1
         }
-        guard nIn > 0 else { return nil }
+        guard nIn > 0 else {
+            // 遮罩里一个亮像素都没有。这一般只会在「遮罩全黑」时出现，
+            // 以前直接返回 nil，界面就会报「自检没跑成（读图失败）」——那是误导：
+            // 图读到了，只是没有可比的对象。返回 covered=0 让上层说清楚。
+            return Result(inside: 0, outside: nOut > 0 ? sumOut / Double(nOut) : 0, covered: 0)
+        }
         return Result(inside: sumIn / Double(nIn),
                       outside: nOut > 0 ? sumOut / Double(nOut) : 0,
                       covered: Double(nIn) / Double(w * h))

@@ -1584,9 +1584,16 @@ final class ImageGenState: ObservableObject {
                     // 判词只能说到「改动是否被限制在涂过的地方」。它无法回答「有没有变成你要的样子」：
                     // 实测同一块水面遮罩，两版提示词都让遮罩内变了 16000+ 像素，
                     // 但都没长出石灯笼——变的是水面雾。数值真、语义假，必须分开说。
-                    let verdict = d.inside > d.outside * 3
-                        ? "改动确实只发生在涂过的地方（是否变成你要的样子，得看画面本身）"
-                        : (d.covered > 0.85 ? "遮罩几乎涂满整幅，等于整图重绘" : "遮罩内改动不明显：强度可能偏低，或提示词没描述到要改的东西")
+                    let verdict: String
+                    if d.covered < 0.001 {
+                        verdict = "遮罩里没有任何被涂的像素（全黑），没有可比区域"
+                    } else if d.inside > d.outside * 3 {
+                        verdict = "改动确实只发生在涂过的地方（是否变成你要的样子，得看画面本身）"
+                    } else if d.covered > 0.85 {
+                        verdict = "遮罩几乎涂满整幅，等于整图重绘"
+                    } else {
+                        verdict = "遮罩内改动不明显：强度可能偏低，或提示词没描述到要改的东西"
+                    }
                     editReport = String(format: "遮罩内差异 %.1f · 遮罩外 %.1f（遮罩占画面 %.0f%%）—— %@",
                                         d.inside, d.outside, d.covered * 100, verdict)
                 } else {
