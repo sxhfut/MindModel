@@ -1581,8 +1581,11 @@ final class ImageGenState: ObservableObject {
             // 而「遮罩没生效、整幅被重画」和「只改了遮罩」在缩略图上看差别很小。
             if let mp = lastMaskURL, let iu = lastInitURL ?? editImageURL, let first = files.first {
                 if let d = ImgDiff.compare(initImage: iu, output: first, mask: mp) {
+                    // 判词只能说到「改动是否被限制在涂过的地方」。它无法回答「有没有变成你要的样子」：
+                    // 实测同一块水面遮罩，两版提示词都让遮罩内变了 16000+ 像素，
+                    // 但都没长出石灯笼——变的是水面雾。数值真、语义假，必须分开说。
                     let verdict = d.inside > d.outside * 3
-                        ? "只改了遮罩区，符合预期"
+                        ? "改动确实只发生在涂过的地方（是否变成你要的样子，得看画面本身）"
                         : (d.covered > 0.85 ? "遮罩几乎涂满整幅，等于整图重绘" : "遮罩内改动不明显：强度可能偏低，或提示词没描述到要改的东西")
                     editReport = String(format: "遮罩内差异 %.1f · 遮罩外 %.1f（遮罩占画面 %.0f%%）—— %@",
                                         d.inside, d.outside, d.covered * 100, verdict)
