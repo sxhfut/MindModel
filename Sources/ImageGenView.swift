@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 
 // MARK: - 生图页
 
@@ -15,6 +16,7 @@ struct ImageGenView: View {
             tierLegend
             modelList
             if ImgRuntime.isComplete(st.selected) {
+                if st.mode == .edit { editPanel }
                 generatePanel
             } else {
                 incompleteHint
@@ -286,19 +288,177 @@ struct ImageGenView: View {
 
     // MARK: 生成
 
+    /// 提示词占位文案。改图与文生图的写法要求完全不同，必须分开说：
+    /// 实测「只写那个物体」几乎不照做（遮罩区基本没变，只多了一点云雾状纹理），
+    /// 必须把整幅画面描述一遍 + 在描述里提到要改成什么。
+    private var promptHint: String {
+        if st.mode == .edit {
+            return "改图的提示词要写**整幅画面**，并说明要把遮罩里改成什么。实测只写「an old stone lantern」几乎不照做；写成「a stone arch bridge over a river …, an old stone lantern beside the arch」才会真的画进去。"
+        }
+        return "描述画面。中英文都可，Qwen-Image 系列图内文字渲染较强，可直接写要出现在画面里的文字。"
+    }
+
+    /// 诊断条的数据源。改图与文生图踩的坑不是同一批，混在一起会互相误导。
+    private var notes: [String] { st.mode == .edit ? st.editNotes : st.qualityNotes }
+
+    // MARK: 改图面板
+
+    /// 改图的交互只在表达一件事：「涂哪儿，改哪儿」。
+    /// 所以画布是主角，参数是配角——强度、笔刷都摆在画布下面，不占版面。
+    private var editPanel: some View {
+        Card {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Text("改这张图").font(.system(size: 15, weight: .semibold))
+                    Text("涂成红色的区域会被重绘，其余像素保留").font(.system(size: 12)).foregroundStyle(.secondary)
+                    Spacer()
+                    if s.snapshot {
+                        Text(st.editImageURL?.lastPathComponent ?? "（未选择底图）")
+                            .font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
+                    } else {
+                        Button("选择图片…") { pickEditImage() }
+                            .buttonStyle(.bordered).controlSize(.small)
+                    }
+                    if st.editImage != nil && !s.snapshot {
+                        Button("撤销") { st.undoStroke() }
+                            .buttonStyle(.bordered).controlSize(.small)
+                            .disabled(st.maskStrokes.isEmpty)
+                        Button("清空遮罩") { st.clearMask() }
+                            .buttonStyle(.bordered).controlSize(.small)
+                            .disabled(st.maskStrokes.isEmpty)
+                    }
+                }
+
+                // 画布。截图模式下不挂 NSViewRepresentable——离屏渲染里它是一块空白，
+                // 视觉回归图会看起来像功能坏了。
+                if s.snapshot {
+                    // ImageRenderer 画不出 NSViewRepresentable。这里用「底图 + 遮罩外接框红块」
+                    // 拼一个等价示意，让视觉回归图能反映改图面板的真实版式，而不是一块灰。
+                    GeometryReader { g in
+                        ZStack(alignment: .topLeading) {
+                            Color.black
+                            if let img = st.editImage {
+                                Image(nsImage: img).resizable().scaledToFit()
+                                    .frame(width: g.size.width, height: g.size.height)
+                            }
+                            if let b = st.maskBounds {
+                                Rectangle().fill(Color.red.opacity(0.35))
+                                    .frame(width: g.size.width * b.width, height: g.size.height * b.height)
+                                    .offset(x: g.size.width * b.minX, y: g.size.height * b.minY)
+                            }
+                            if st.editImage == nil {
+                                Text("把底图拖到这里，或点「选择图片」")
+                                    .font(.system(size: 12)).foregroundStyle(.tertiary)
+                                    .frame(width: g.size.width, height: g.size.height)
+                            }
+                        }
+                    }
+                    .frame(height: 320)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                } else {
+                    MaskCanvas(image: st.editImage,
+                               strokes: $st.maskStrokes,
+                               brushRadius: st.brushRadius)
+                        .frame(height: 340)
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(T.line, lineWidth: 0.7))
+                        .modifier(DropImages(enabled: true, onData: { datas in
+                            if let d = datas.first { st.loadEditImage(data: d) }
+                        }))
+                }
+
+                HStack(spacing: 12) {
+                    Text("笔刷").font(.system(size: 12)).foregroundStyle(.secondary)
+                    if s.snapshot {
+                        numChip("\(Int(st.brushRadius * 1000))‰", width: 60)
+                    } else {
+                        Slider(value: $st.brushRadius, in: 0.015...0.18).frame(width: 120)
+                        Text("\(Int(st.brushRadius * 1000))‰").font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(.secondary).frame(width: 40, alignment: .leading)
+                    }
+                    Text("强度").font(.system(size: 12)).foregroundStyle(.secondary)
+                    if s.snapshot {
+                        numChip(String(format: "%.2f", st.strength), width: 48)
+                    } else {
+                        Slider(value: $st.strength, in: 0.25...0.95).frame(width: 140)
+                        Text(String(format: "%.2f", st.strength)).font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(.secondary).frame(width: 34, alignment: .leading)
+                    }
+                    Text(strengthHint).font(.system(size: 11)).foregroundStyle(.tertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                }
+
+                HStack(spacing: 10) {
+                    if let n = st.editImageURL?.lastPathComponent {
+                        Text(n).font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(.secondary).lineLimit(1)
+                        Text("\(Int(st.editPixel.width))×\(Int(st.editPixel.height)) → 输出 \(st.options.width)×\(st.options.height)")
+                            .font(.system(size: 11)).foregroundStyle(.tertiary)
+                    } else {
+                        Text("改图不从噪声起步，从这张图起步。也可以把「出图」里的任意一张点「继续改这张」拿来当底图。")
+                            .font(.system(size: 11)).foregroundStyle(.tertiary)
+                    }
+                    Spacer()
+                    Text("已涂 \(st.maskStrokes.count) 笔").font(.system(size: 11)).foregroundStyle(.tertiary)
+                }
+            }
+        }
+    }
+
+    /// 强度的含义必须说人话。「去噪强度」在界面上等于没解释。
+    private var strengthHint: String {
+        switch st.strength {
+        case ..<0.5: return "偏低：遮罩区常常只留下一点残影"
+        case ..<0.7: return "中等：改动贴合原构图，适合换掉一件小物件"
+        case ..<0.88: return "偏高：遮罩区基本重画，推荐起点"
+        default: return "很高：接近整幅重绘，遮罩外的稳定也会变差"
+        }
+    }
+
+    private func pickEditImage() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.image]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        if panel.runModal() == .OK, let u = panel.url { st.loadEditImage(url: u) }
+    }
+
     private var generatePanel: some View {
         Card {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    Text("出图").font(.system(size: 15, weight: .semibold))
+                    Text(st.mode == .edit ? "出图（改图）" : "出图").font(.system(size: 15, weight: .semibold))
                     Text(st.selected.title).font(.system(size: 12)).foregroundStyle(.secondary)
+                    // 两种工作方式的起点完全不同（噪声 vs 已有像素），必须摆在最显眼的位置，
+                    // 不能藏在子菜单里——用户找不到就会以为这应用只能从零生成。
+                    if s.snapshot {
+                        HStack(spacing: 8) {
+                            ForEach(ImgMode.allCases, id: \.self) { m in
+                                Text(m.rawValue)
+                                    .font(.system(size: 12, weight: st.mode == m ? .semibold : .regular))
+                                    .foregroundStyle(st.mode == m ? T.accent : Color.primary.opacity(0.6))
+                                    .padding(.horizontal, 8).padding(.vertical, 3)
+                                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .fill(st.mode == m ? T.accent.opacity(0.16) : Color.primary.opacity(0.05)))
+                            }
+                        }
+                    } else {
+                        Picker("", selection: Binding(get: { st.mode }, set: { st.enter(mode: $0) })) {
+                            ForEach(ImgMode.allCases, id: \.self) { m in Text(m.rawValue).tag(m) }
+                        }
+                        .pickerStyle(.segmented).labelsHidden().frame(width: 150).controlSize(.small)
+                    }
                     Spacer()
                     if st.running {
                         Button("取消") { st.cancel() }.buttonStyle(.bordered).controlSize(.small)
                     } else {
-                        Button("生成") { st.generate() }
+                        Button(st.mode == .edit ? "开始改图" : "生成") { st.generate() }
                             .buttonStyle(.borderedProminent).controlSize(.small)
-                            .disabled(st.runtimePath == nil)
+                            .disabled(st.runtimePath == nil
+                                      || (st.mode == .edit && !st.editReady))
+                            .help(st.mode == .edit && !st.editReady ? "改图需要一张底图 + 涂过遮罩" : "")
                     }
                 }
 
@@ -306,7 +466,7 @@ struct ImageGenView: View {
                 // 截图模式下必须换成等高的静态文本，否则视觉回归图全是黄块。
                 if s.snapshot {
                     Text(st.prompt.isEmpty
-                         ? "描述画面。中英文都可，Qwen-Image 系列图内文字渲染较强，可直接写要出现在画面里的文字。"
+                         ? promptHint
                          : st.prompt)
                         .font(.system(size: 13))
                         .foregroundStyle(st.prompt.isEmpty ? .tertiary : .primary)
@@ -323,7 +483,7 @@ struct ImageGenView: View {
                         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(T.line, lineWidth: 0.7))
                         .overlay(alignment: .topLeading) {
                             if st.prompt.isEmpty {
-                                Text("描述画面。中英文都可，Qwen-Image 系列图内文字渲染较强，可直接写要出现在画面里的文字。")
+                                Text(promptHint)
                                     .font(.system(size: 12)).foregroundStyle(.tertiary)
                                     .padding(.horizontal, 11).padding(.vertical, 13)
                                     .allowsHitTesting(false)
@@ -333,8 +493,25 @@ struct ImageGenView: View {
 
                 // 档位：把「尺寸 × 步数」的取舍显式化。整组参数仍可手改，
                 // 预设只是把常见的三种用法摆在明面上。
+                // 档位只对文生图有意义：它同时改尺寸和步数，而改图的尺寸必须跟底图走，
+                // 把「档位」摆在改图里只会诱导用户无意中把底图放大重采样。
+                if st.mode == .edit {
+                    HStack(spacing: 8) {
+                        Text("步数").font(.system(size: 12)).foregroundStyle(.secondary)
+                        if s.snapshot {
+                            numChip("\(st.options.steps)")
+                        } else {
+                            TextField("", value: $st.options.steps, format: .number)
+                                .frame(width: 56).textFieldStyle(.roundedBorder)
+                            Stepper("", value: $st.options.steps, in: 4...80, step: 1)
+                                .labelsHidden().controlSize(.mini)
+                        }
+                        Text("尺寸由底图决定（\(st.options.width)×\(st.options.height)），\(st.strength < 0.5 ? "强度偏低时改不动" : "强度与步数共同决定改动是否落地")")
+                            .font(.system(size: 11)).foregroundStyle(.tertiary)
+                        Spacer()
+                    }
+                } else {
                 HStack(spacing: 8) {
-                    Text("档位").font(.system(size: 12)).foregroundStyle(.secondary)
                     ForEach(ImageGenState.Preset.allCases, id: \.self) { p in
                         let on = st.preset == p
                         Button(p.rawValue) { st.apply(p, for: st.selected) }
@@ -353,6 +530,7 @@ struct ImageGenView: View {
                             .font(.system(size: 11)).foregroundStyle(.tertiary)
                     }
                     Spacer()
+                }
                 }
 
                 HStack(spacing: 14) {
@@ -446,9 +624,9 @@ struct ImageGenView: View {
 
                 // 画质诊断：把「这张为什么会发软」直接说在参数旁边，
                 // 而不是让人反复调种子碰运气。
-                if !st.qualityNotes.isEmpty && !st.running {
+                if !notes.isEmpty && !st.running {
                     VStack(alignment: .leading, spacing: 4) {
-                        ForEach(st.qualityNotes, id: \.self) { n in
+                        ForEach(notes, id: \.self) { n in
                             HStack(alignment: .top, spacing: 6) {
                                 Image(systemName: "exclamationmark.triangle.fill")
                                     .font(.system(size: 10)).foregroundStyle(T.warn)
@@ -526,15 +704,35 @@ struct ImageGenView: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                // 改图自检：把「改的是不是那个地方」变成一个可读的数，而不是靠眼睛猜。
+                if let r = st.editReport {
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "checkmark.seal").font(.system(size: 10)).foregroundStyle(T.accent)
+                        Text(r).font(.system(size: 11)).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(7)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(T.accent.opacity(0.08)))
+                }
                 if !st.outputs.isEmpty {
                     HStack(spacing: 10) {
                         ForEach(st.outputs, id: \.self) { u in
                             if let img = NSImage(contentsOf: u) {
-                                Image(nsImage: img)
-                                    .resizable().scaledToFit()
-                                    .frame(maxWidth: 260, maxHeight: 260)
-                                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(T.line, lineWidth: 0.7))
+                                VStack(spacing: 5) {
+                                    Image(nsImage: img)
+                                        .resizable().scaledToFit()
+                                        .frame(maxWidth: 260, maxHeight: 260)
+                                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                                        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(T.line, lineWidth: 0.7))
+                                    // 「接着改这张」是改图真正的入口：改一张图往往要改好几处，
+                                    // 让用户回到画布重新选文件等于把工作流断开。
+                                    if !st.running {
+                                        Button("继续改这张") { st.editAgain(from: u) }
+                                            .buttonStyle(.bordered).controlSize(.mini)
+                                    }
+                                }
                             }
                         }
                         Spacer()

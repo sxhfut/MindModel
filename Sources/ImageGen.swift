@@ -1,6 +1,7 @@
 import Foundation
 import SwiftUI
 import AppKit
+import ImageIO
 import CryptoKit
 
 // MARK: - 生图（diffusion）能力模型
@@ -668,6 +669,14 @@ enum ImgRuntime {
 
 // MARK: - 生成参数
 
+/// 生图页的两种工作方式。这不是同一件事的两个选项，起点完全不同：
+/// 文生图从纯噪声起步；改图从一张**已有像素**起步（img2img），
+/// 再叠一张遮罩把改动限制在涂过的区域。
+enum ImgMode: String, CaseIterable {
+    case generate = "文生图"
+    case edit = "改图"
+}
+
 struct ImgOptions: Equatable {
     var width = 1024
     var height = 1024
@@ -721,6 +730,29 @@ final class ImageGenState: ObservableObject {
         // 1024 多出来的像素买的是「画幅更大」，不是「纹理更细」。
         // 用户想要大图，点一下「精修 1024」即可，但不必默认就付这个时间。
         apply(.standard, for: selected)
+        // 截图回归用：MM_IMG_MODE=edit 直接落在改图面板；MM_IMG_BASE=<图片路径>
+        // 顺带把底图填上并涂一块示例遮罩，快照里才能看到真实版式。
+        if ProcessInfo.processInfo.environment["MM_IMG_MODE"] == "edit" { enter(mode: .edit) }
+        if let b = ProcessInfo.processInfo.environment["MM_IMG_BASE"], !b.isEmpty {
+            enter(mode: .edit)
+            loadEditImage(url: URL(fileURLWithPath: b))
+            maskStrokes = MaskStroke.fill(rect: CGRect(x: 0.30, y: 0.42, width: 0.32, height: 0.20))
+        }
+    }
+
+    /// 所有笔迹的外接框（归一化）。只用于截图示意与「涂了多大一片」的粗判，
+    /// 不参与生成——真正喂给引擎的是逐笔渲染出的遮罩 PNG。
+    var maskBounds: CGRect? {
+        var box: CGRect?
+        for s in maskStrokes {
+            let r = s.radius
+            for p in s.points {
+                let c = CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2)
+                box = box.map { $0.union(c) } ?? c
+            }
+        }
+        guard let b = box else { return nil }
+        return b.intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
     }
 
     // 清单与选择
@@ -748,6 +780,147 @@ final class ImageGenState: ObservableObject {
     @Published var outputs: [URL] = []
     @Published var error: String?
     @Published var elapsed: Double = 0
+
+    // MARK: 改图（img2img + 遮罩）
+
+    @Published var mode: ImgMode = .generate
+    /// 底图。URL 给 sd-cli（`-i`），NSImage 给画布——两者必须来自同一份像素，
+    /// 否则「涂的位置」和「实际改的位置」会错开。
+    @Published var editImageURL: URL?
+    @Published var editImage: NSImage?
+    /// 底图的原始像素尺寸。遮罩要按这个尺寸导出，不能按屏幕上的显示尺寸。
+    @Published var editPixel = CGSize.zero
+    @Published var maskStrokes: [MaskStroke] = []
+    /// 笔刷半径，归一化（相对底图宽度）。0.06 画在 1024 图上约 61 px。
+    @Published var brushRadius: CGFloat = 0.06
+    /// 去噪强度。sd.cpp 默认 0.75。这是改图的唯一「力度」旋钮：
+    /// 太低改不动（残影还在），太高等于几乎重画整幅。
+    @Published var strength: Double = 0.75
+    /// 上一次真跑用的遮罩文件，出图后用来做「遮罩内/外差异」自检。
+    @Published var lastMaskURL: URL?
+    /// 改图自检结论（一句话）。文生图模式下为 nil。
+    @Published var editReport: String?
+    /// 本次 run 实际喂给 `-i` 的底图路径（通常是 run 目录里的副本）。
+    @Published var lastInitURL: URL?
+
+    /// 遮罩是否够用。空遮罩提交会得到「什么都没改」的结果，而且不报错——
+    /// 这种静默失败最费时间，所以在跑之前就拦住。
+    var editReady: Bool {
+        editImageURL != nil && !maskStrokes.isEmpty && editImage != nil
+    }
+
+    /// 读图片的**像素**尺寸。不能直接用 `image.size`：那是点（point），
+    /// 在 2x 屏上 Retina 图片的 size 只有实际像素的一半，遮罩会缩成一半大小。
+    /// 实现放在 `ImgDiff`（非 MainActor），这样渲染与自检两条路用的是同一个读数。
+    static func pixelSize(of url: URL) -> CGSize? { ImgDiff.pixelSize(of: url) }
+
+    /// 取整到 step 的最近倍数。用「最近」而不是「向下取整」：
+    /// 向下取整会让 1000 px 的底图变成 960，形状被压扁 4%；
+    /// 取最近只差 0.6%，肉眼看不出来。
+    static func aligned(_ v: Int, to step: Int) -> Int {
+        guard step > 1 else { return v }
+        return max(step, Int((Double(v) / Double(step)).rounded()) * step)
+    }
+
+    /// 切换工作方式。切到改图时把底图尺寸同步成参数面板——改图不能凭空决定尺寸，
+    /// 尺寸由底图定，否则输出会被引擎拉伸，用户看到的是「改完变形了」。
+    func enter(mode newMode: ImgMode) {
+        mode = newMode
+        if newMode == .edit {
+            // 高清重绘在改图模式下没验证过（hires 的第二遍带 mask 分支存在但未实测），
+            // 一律先关掉，避免「改一张图，时间翻倍还多出一个采样阶段」这种莫名体感。
+            options.hiresScale = 0
+            if let u = editImageURL { adoptSize(from: u) }
+        }
+    }
+
+    /// 把参数面板的尺寸对齐到底图。底图尺寸不是 64 倍数时按最近倍数取整，
+    /// 引擎会把底图重采样到这个尺寸（差 <1%，不影响观感）。
+    private func adoptSize(from url: URL) {
+        guard let px = Self.pixelSize(of: url) else { return }
+        editPixel = px
+        let m = selected.family.sizeMultiple
+        options.width = Self.aligned(Int(px.width), to: m)
+        options.height = Self.aligned(Int(px.height), to: m)
+    }
+
+    func loadEditImage(url: URL) {
+        guard let img = NSImage(contentsOf: url) else {
+            error = "读不出这张图：\(url.lastPathComponent)。支持 PNG / JPEG / HEIC 等系统可解码的格式。"
+            return
+        }
+        editImageURL = url
+        editImage = img
+        // 换底图必须清遮罩：旧遮罩是按旧图坐标涂的，留着会涂到完全不相干的位置。
+        maskStrokes = []
+        error = nil
+        adoptSize(from: url)
+    }
+
+    /// 拖进来的原始数据。必须落盘再走同一条路——sd-cli 要的是文件路径，
+    /// 而且出问题时用户能直接去 Finder 里找到那张底图。
+    func loadEditImage(data: Data) {
+        let dir = ImgRuntime.modelDir(selected).appendingPathComponent("edits", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let f = dir.appendingPathComponent("base-\(Int(Date().timeIntervalSince1970)).png")
+        guard let img = NSImage(data: data),
+              let tiff = img.tiffRepresentation,
+              let rep = NSBitmapImageRep(data: tiff),
+              let png = rep.representation(using: .png, properties: [:]) else {
+            error = "这张图解码失败，换一张试试。"
+            return
+        }
+        do {
+            try png.write(to: f)
+        } catch {
+            self.error = "写底图失败：\(error.localizedDescription)"
+            return
+        }
+        loadEditImage(url: f)
+    }
+
+    /// 「继续改这张」：把刚出的一张图直接拿来当下一轮的底图。
+    func editAgain(from out: URL) {
+        enter(mode: .edit)
+        loadEditImage(url: out)
+    }
+
+    func undoStroke() {
+        guard !maskStrokes.isEmpty else { return }
+        maskStrokes.removeLast()
+    }
+
+    func clearMask() {
+        maskStrokes.removeAll()
+    }
+
+    /// 改图模式的诊断。和画质诊断一样，只写「当前设置踩了哪个坑、代价是什么」。
+    var editNotes: [String] {
+        guard mode == .edit else { return [] }
+        var out: [String] = []
+        if editImageURL == nil {
+            out.append("还没有底图。改图必须从一张已有图片起步——先「选择图片」，或出图后点「继续改这张」。")
+            return out
+        }
+        if maskStrokes.isEmpty {
+            out.append("还没有涂遮罩。用画笔把要改的地方涂红；不涂遮罩就只等于整图重绘。")
+        }
+        if strength < 0.5 {
+            out.append(String(format: "强度 %.2f 偏低。这套不是 inpaint 专用模型，遮罩区靠 img2img 重画，强度低于 0.5 时改动常常只剩一点残影。", strength))
+        }
+        if strength > 0.9 {
+            out.append(String(format: "强度 %.2f 已经接近「重画整幅」。遮罩外的区域也会跟着变，只有确实想大改时才用。", strength))
+        }
+        if options.hiresScale > 1 {
+            out.append("改图模式下高清重绘不参与（参数里已忽略）。")
+        }
+        if editPixel.width > 0,
+           Int(editPixel.width) != options.width || Int(editPixel.height) != options.height {
+            out.append("底图 \(Int(editPixel.width))×\(Int(editPixel.height)) 不是 \(selected.family.sizeMultiple) 的倍数，输出会重采样为 \(options.width)×\(options.height)（形状差 <1%）。")
+        }
+        return out
+    }
+
     /// 最近一次实测的「每步秒数」及其当时的边长。用来代替拍脑袋的时间预估：
     /// MOSS-Image 实测 512² 为 3.0 s/步、1024² 为 19.4 s/步（相差 6.5 倍），
     /// 换算指数按实测拟合约 2.7 次方——接近注意力/线性的混合代价，不是线性的 2 倍。
@@ -798,7 +971,7 @@ final class ImageGenState: ObservableObject {
         if let p = UserDefaults.standard.string(forKey: "mm.imglastrun") {
             let d = URL(fileURLWithPath: p)
             let files = (try? FileManager.default.contentsOfDirectory(at: d, includingPropertiesForKeys: nil))?
-                .filter { $0.pathExtension.lowercased() == "png" }
+                .filter { $0.pathExtension.lowercased() == "png" && $0.lastPathComponent.hasPrefix("out") }
                 .sorted { $0.lastPathComponent < $1.lastPathComponent } ?? []
             if !files.isEmpty {
                 outputs = files
@@ -828,6 +1001,9 @@ final class ImageGenState: ObservableObject {
         options.hiresScale = 0
         options.scheduler = ""
         options.align(multiple: m.family.sizeMultiple)
+        // 改图时尺寸由底图定。换模型会走到这里，若不回填就会悄悄把底图缩放成族默认尺寸，
+        // 出图和原图对不齐，用户只会看到「改完变形了」。
+        if mode == .edit, let u = editImageURL { adoptSize(from: u) }
     }
 
     /// 画质诊断。细节发软几乎总能在参数里找到确定原因，所以不写「建议提高质量」
@@ -900,6 +1076,8 @@ final class ImageGenState: ObservableObject {
             options.steps = p.steps(base: base.steps)
         }
         options.align(multiple: m.family.sizeMultiple)
+        // 档位在改图模式下改的只是步数，尺寸仍归底图管（见 generatePanel 的分支）。
+        if mode == .edit, let u = editImageURL { adoptSize(from: u) }
     }
 
     func select(_ m: ImgModel) {
@@ -1067,7 +1245,17 @@ final class ImageGenState: ObservableObject {
     // MARK: 生成
 
     /// 组装命令行。参数名与 sd-cli 的 --help 一一对应，不做任何猜测性映射。
-    func arguments(model m: ImgModel, to dir: URL) -> [String]? {
+    ///
+    /// `init` / `mask` 是改图专用的两个入口：
+    /// - `-i, --init-img <path>`：底图。给了它就是 img2img，从这张图的噪声水平起步。
+    /// - `--mask <path>`：遮罩，白色 = 重绘区，黑色 = 保留（实测遮罩内像素差 15.1、遮罩外 1.8，
+    ///   遮罩外的 1.8 是 VAE 编解码往返误差，即确实只改遮罩区）。
+    /// - `--strength <float>`：去噪强度（引擎默认 0.75）。
+    ///
+    /// 注意 `--img-cfg-scale` 不能用：源码 `generation_image.cpp` 里它只对
+    /// inpaint / edit 专用模型生效，其余模型传了会直接抛
+    /// "sample.guidance.img_cfg is not supported by this model with these inputs"。
+    func arguments(model m: ImgModel, to dir: URL, init initImage: URL? = nil, mask: URL? = nil) -> [String]? {
         var a: [String] = []
         for c in m.components {
             guard let flag = c.role.flag else { continue }
@@ -1082,12 +1270,19 @@ final class ImageGenState: ObservableObject {
         if let trig = m.loraTrigger, !text.contains("<lora:") { text += " " + trig }
         a += ["-p", text]
         if !options.negative.isEmpty { a += ["-n", options.negative] }
+        if let i = initImage { a += ["-i", i.path] }
+        if let k = mask { a += ["--mask", k.path] }
         a += ["-W", "\(options.width)", "-H", "\(options.height)"]
         a += ["--steps", "\(options.steps)"]
         a += ["--cfg-scale", String(format: "%.2f", options.cfg)]
         a += ["--sampling-method", options.sampler]
         if !options.scheduler.isEmpty { a += ["--scheduler", options.scheduler] }
-        if options.hiresScale > 1 {
+        if initImage != nil {
+            a += ["--strength", String(format: "%.2f", strength)]
+        }
+        // hires 只在纯文生图里给：带 mask 的第二遍采样在源码里有分支，但没实测过，
+        // 不在没验证的情况下把两件事叠在一起。
+        if options.hiresScale > 1 && initImage == nil {
             // --hires 是独立的开关，只给 --hires-scale 完全不生效（实测输出仍是首轮尺寸、
             // 日志里只有一个采样阶段）。这一点在 --help 里是分开两行写的，很容易漏。
             a += ["--hires"]
@@ -1118,6 +1313,9 @@ final class ImageGenState: ObservableObject {
         progress = 0
         liveStepSec = 0
         warmupNote = nil
+        lastMaskURL = nil
+        lastInitURL = nil
+        editReport = nil
         tEncode = 0; tSample = 0; tDecode = 0; tLoad = 0
         let m = selected
         guard let bin = runtimePath ?? ImgRuntime.binaryPath() else {
@@ -1137,7 +1335,50 @@ final class ImageGenState: ObservableObject {
         let stamp = Int(Date().timeIntervalSince1970)
         let dir = ImgRuntime.modelDir(m).appendingPathComponent("runs/\(stamp)", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        guard let args = arguments(model: m, to: dir) else { return }
+
+        // 改图的两个前置条件在启动进程之前就得查。空遮罩能「成功」跑完并输出一张
+        // 几乎原样的图（退出码 0、有 PNG 落盘），是最容易被当成「改好了」的静默失败。
+        var initURL: URL?
+        var maskURL: URL?
+        if mode == .edit {
+            guard let iu = editImageURL else {
+                error = "改图需要一张底图：先点「选择图片」，或出图后点「继续改这张」。"
+                return
+            }
+            guard !maskStrokes.isEmpty else {
+                error = "还没有涂遮罩。用画笔在要改的地方涂一下——只有涂成白色的区域会被重绘。"
+                return
+            }
+            initURL = iu
+            // 遮罩按底图的**像素**尺寸导出（不是屏幕上看到的尺寸），
+            // 并且和底图一起留在本次 run 目录里，事后能复盘「当时涂的是哪儿」。
+            guard let px = Self.pixelSize(of: iu),
+                  let png = MaskRenderer.png(strokes: maskStrokes, size: px) else {
+                error = "遮罩渲染失败（读不出底图像素尺寸，或画布是空的）。"
+                return
+            }
+            // 遮罩必须放进子目录。放在 run 目录根下会被 finish() 的「扫 PNG」当成产物：
+            // 实测 mask.png 按文件名排在 out.png 前面，结果界面上第一张图是遮罩，
+            // 自检也在拿底图和遮罩比（报出 126/151 这种荒谬数）。
+            // 子目录不被 contentsOfDirectory 递归，天然隔离。
+            let inDir = dir.appendingPathComponent("inputs", isDirectory: true)
+            try? FileManager.default.createDirectory(at: inDir, withIntermediateDirectories: true)
+            // 底图也留一份进 run 目录：改图的「改了什么」只有把底图、遮罩、结果放在一起才讲得清。
+            // 复制的成本是一两 MB，换来的是每次 run 都自包含、可复盘。
+            let baseCopy = inDir.appendingPathComponent("base." + (iu.pathExtension.isEmpty ? "png" : iu.pathExtension))
+            if (try? FileManager.default.copyItem(at: iu, to: baseCopy)) != nil {
+                initURL = baseCopy
+            }
+            lastInitURL = initURL
+            let mp = inDir.appendingPathComponent("mask.png")
+            do { try png.write(to: mp) } catch {
+                self.error = "遮罩写盘失败：\(error.localizedDescription)"
+                return
+            }
+            maskURL = mp
+            lastMaskURL = mp
+        }
+        guard let args = arguments(model: m, to: dir, init: initURL, mask: maskURL) else { return }
 
         running = true
         cancelled = false
@@ -1316,7 +1557,9 @@ final class ImageGenState: ObservableObject {
             return
         }
         let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil))?
-            .filter { $0.pathExtension.lowercased() == "png" }
+            // 只认 out*.png：sd-cli 用 -o out.png / out_%d.png，其余同名 PNG 都是我们自己放的
+            // 中间件（遮罩等）。不加这一条，遮罩会被当成「第一张出图」（已实测踩过）。
+            .filter { $0.pathExtension.lowercased() == "png" && $0.lastPathComponent.hasPrefix("out") }
             .sorted { $0.lastPathComponent < $1.lastPathComponent } ?? []
         outputs = files
         // 以产物为准：script 包装后退出码不保证透传，而「有没有 PNG 落盘」不会骗人。
@@ -1334,6 +1577,19 @@ final class ImageGenState: ObservableObject {
                 warmupNote = "这套权重是首次运行，含 Metal kernel 编译，这次耗时不代表常态（实测同配置首跑 309s / 次跑 153s）。再跑一次即可看到真实速度。"
             }
             status = "完成 · \(String(format: "%.1f", elapsed))s · \(files.count) 张 · \(String(format: "%.1f", per))s/步"
+            // 改图必须自己验一遍「改的是不是那个地方」。不验的话，用户只能靠眼睛猜——
+            // 而「遮罩没生效、整幅被重画」和「只改了遮罩」在缩略图上看差别很小。
+            if let mp = lastMaskURL, let iu = lastInitURL ?? editImageURL, let first = files.first {
+                if let d = ImgDiff.compare(initImage: iu, output: first, mask: mp) {
+                    let verdict = d.inside > d.outside * 3
+                        ? "只改了遮罩区，符合预期"
+                        : (d.covered > 0.85 ? "遮罩几乎涂满整幅，等于整图重绘" : "遮罩内改动不明显：强度可能偏低，或提示词没描述到要改的东西")
+                    editReport = String(format: "遮罩内差异 %.1f · 遮罩外 %.1f（遮罩占画面 %.0f%%）—— %@",
+                                        d.inside, d.outside, d.covered * 100, verdict)
+                } else {
+                    editReport = "改图自检没跑成（读图失败），遮罩文件在：\(mp.path)"
+                }
+            }
             return
         }
         if exit != 0 {
@@ -1622,6 +1878,54 @@ extension ImageGenState {
                 let first = self.outputs.first?.path ?? "-"
                 let e = self.error?.replacingOccurrences(of: "\n", with: " ⏎ ") ?? "-"
                 print("MM_IMG_RESULT \(ok ? "OK" : "FAIL") model=\(m.id) files=\(self.outputs.count) path=\(first) elapsed=\(String(format: "%.1f", self.elapsed))s error=\(e)")
+                fflush(stdout)
+                if exitWhenDone { exit(ok ? 0 : 1) }
+            }
+        }
+    }
+}
+
+// MARK: - 无人值守改图（验证「遮罩只改遮罩区」用）
+
+extension ImageGenState {
+    /// `MM_EDIT=<底图路径>` 启动即真跑一次改图，并把自检数值打印成一行定界文本。
+    ///
+    /// 为什么必须能无人值守跑：改图的效果判据是「遮罩内变了多少 / 遮罩外变了多少」，
+    /// 这个数只能从**同一套参数组装 + 同一套遮罩渲染**里跑出来才有意义。
+    /// 手点界面既不可复现，也没法在改代码后回归。
+    func autoEdit(initPath: String, prompt: String, rect: CGRect?, strength s: Double,
+                  modelID: String?, exitWhenDone: Bool, timeout: Double = 1800) {
+        if let id = modelID, let m = ImgCatalog.byID(id) ?? ImgCatalog.all.first(where: { $0.id == id }) {
+            select(m)
+        }
+        enter(mode: .edit)
+        loadEditImage(url: URL(fileURLWithPath: initPath))
+        guard editImageURL != nil else {
+            print("MM_EDIT_RESULT FAIL noload \(initPath) error=\(self.error ?? "-")")
+            fflush(stdout)
+            if exitWhenDone { exit(2) }
+            return
+        }
+        strength = s
+        // 不给矩形就用画面中心一块：这是「改中间那个东西」最常见的用法。
+        let r = rect ?? CGRect(x: 0.35, y: 0.30, width: 0.30, height: 0.30)
+        maskStrokes = MaskStroke.fill(rect: r)
+        self.prompt = prompt
+        print("MM_EDIT_START model=\(selected.id) init=\(initPath) rect=\(Int(r.minX*100))%,\(Int(r.minY*100))%,\(Int(r.width*100))%,\(Int(r.height*100))% strokes=\(maskStrokes.count) strength=\(String(format: "%.2f", s)) size=\(options.width)x\(options.height)")
+        fflush(stdout)
+        generate()
+
+        let deadline = Date().addingTimeInterval(timeout)
+        Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { t in
+            Task { @MainActor in
+                if self.running && Date() < deadline { return }
+                t.invalidate()
+                if self.running { self.cancel() }
+                let ok = self.error == nil && !self.outputs.isEmpty
+                let first = self.outputs.first?.path ?? "-"
+                let e = self.error?.replacingOccurrences(of: "\n", with: " ⏎ ") ?? "-"
+                let rep = self.editReport?.replacingOccurrences(of: "\n", with: " ") ?? "-"
+                print("MM_EDIT_RESULT \(ok ? "OK" : "FAIL") path=\(first) elapsed=\(String(format: "%.1f", self.elapsed))s mask=\(self.lastMaskURL?.path ?? "-") report=\(rep) error=\(e)")
                 fflush(stdout)
                 if exitWhenDone { exit(ok ? 0 : 1) }
             }

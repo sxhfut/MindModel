@@ -2964,6 +2964,29 @@ struct MindModelApp: App {
                             state.img.autoRun(modelID: m, prompt: p, exitWhenDone: ex, preset: ps)
                         }
                     }
+                    // 无人值守改图：MM_EDIT=<底图路径>，可选 MM_EDIT_RECT="x0,y0,w,h"（归一化）、
+                    // MM_EDIT_STRENGTH、MM_EDIT_PROMPT。跑完打印遮罩内/外差异，用来验「只改遮罩区」。
+                    if let ip = ProcessInfo.processInfo.environment["MM_EDIT"], !ip.isEmpty {
+                        let env = ProcessInfo.processInfo.environment
+                        let p = env["MM_EDIT_PROMPT"]
+                            ?? "a photo of an old stone arch bridge over a river, soft daylight, an old stone lantern beside the arch"
+                        let ex = env["MM_EDIT_EXIT"] == "1"
+                        var rect: CGRect? = nil
+                        if let s = env["MM_EDIT_RECT"] {
+                            let v = s.split(separator: ",").compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
+                            if v.count == 4 {
+                                rect = CGRect(x: v[0], y: v[1], width: v[2], height: v[3])
+                            } else {
+                                print("MM_EDIT_WARN bad MM_EDIT_RECT=\(s)（要 4 个逗号分隔的 0…1 数值）")
+                                fflush(stdout)
+                            }
+                        }
+                        let st = Double(env["MM_EDIT_STRENGTH"] ?? "") ?? 0.75
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+                            state.img.autoEdit(initPath: ip, prompt: p, rect: rect, strength: st,
+                                               modelID: env["MM_EDIT_MODEL"], exitWhenDone: ex)
+                        }
+                    }
                     // 无人值守合并：MM_MERGE=<模型 id> 启动即跑「LoRA → 权重」的两步合并。
                     // 合并要 3–4 分钟且中途要吃 9.5 GB，靠手点界面验证太慢，也难复现。
                     if let m = ProcessInfo.processInfo.environment["MM_MERGE"], !m.isEmpty {

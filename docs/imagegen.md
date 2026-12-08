@@ -232,8 +232,87 @@ morning mist, fine film grain, highly detailed`；MOSS-Image SFT Q4_K，cfg 3.0�
   HuggingFace 直连同一文件正常。应用在判定为内容政策拒绝时自动切直连，并在界面说明。
 - **成功判定**：以「有没有 PNG 落盘」为准，退出码只作参考（伪终端包装后不保证透传）。
 - **组件不可拆**：去噪器、文本编码器、VAE（MOSS 另需分词器）必须成套，缺一即不出图。
+- **遮罩和产物不能放同一层目录**：应用扫 run 目录取 PNG 当产物，`mask.png` 按文件名
+  排在 `out.png` 前面，会被当成「第一张出图」（已实测踩过：自检报出「遮罩内 126 / 遮罩外 151」
+  这种荒谬数，因为它在拿底图和遮罩比）。遮罩与底图副本统一放 `runs/<ts>/inputs/`。
+- **产物只认 `out*.png`**：sd-cli 用 `-o out.png` / `out_%d.png`，扫目录时加前缀过滤是
+  第二道保险，防止以后往 run 目录里再丢中间件时重犯同一个错。
 
-## 7. 无人值守自测
+## 8. 改图 / 局部重绘（只改画面里的一个细节）
+
+### 8.1 凭什么能做
+
+sd-cli 有 `-i/--init-img` + `--mask` + `--strength` 三件套，不需要 inpaint 专用模型，
+也不需要 ControlNet。非 inpaint 模型走的是源码里的 `denoise_mask = mask_latent` 分支
+（`src/api/generation_image.cpp`）：遮罩被降到 latent 尺度，只作为采样时的去噪掩码，
+所以遮罩外等于「保留原 latent + 一遍 VAE 往返」。
+
+### 8.2 实测：遮罩真的只改遮罩区
+
+条件：MOSS-Image SFT Q4_K，768²/30 步 dpm++2m，strength 0.75，底图为一张 768² 出图，
+遮罩为拱门区域（归一化 0.30,0.42,0.32,0.20，约画面 9%）。提示词写**整幅画面** +
+「拱门里挂一盏小路灯」。
+
+| 指标 | 数值 |
+|---|---|
+| 遮罩内平均绝对亮度差 | **13.2** |
+| 遮罩外平均绝对亮度差 | **1.1** |
+| 明显变化像素（差 > 60）遮罩内 / 外 | 9880 / 568 |
+| 变化外接框（归一化） | x 0.27…0.64，y 0.36…0.60（遮罩本身 0.30…0.62 / 0.42…0.62） |
+| 耗时 | 171.5 s（与同尺寸文生图同量级） |
+
+遮罩外的 1.1 不是 0，那是 VAE 编解码往返误差——**判读方式不是「越接近 0 越好」，
+而是「遮罩外必须显著小于遮罩内」**（这里差 12 倍）。界面每次改图后都会自动算这两个数
+（`ImgDiff.compare`），并给出结论：只改了遮罩区 / 遮罩几乎涂满整幅 / 遮罩内改动不明显。
+
+### 8.3 唯一真正的使用门槛：提示词要写整幅画面
+
+非 inpaint 模型没有「局部」这个概念，它看到的是一次普通的 img2img 去噪，
+遮罩只是告诉它「哪些 latent 从原图起步」。所以：
+
+- ✗ 只写「an old stone lantern」→ 实测遮罩区基本没变，只多了一点云雾状纹理
+- ✓ 写「a stone arch bridge over a river, soft daylight, **an old stone lantern beside the arch**」
+  → 石灯笼才真的出现在遮罩里
+
+这条已写进界面的提示词占位文案里，不靠用户自己悟。
+
+### 8.4 强度（strength）的取舍
+
+引擎默认 0.75，也是本应用推荐的起点：
+
+- `< 0.5`：遮罩区常常只剩一点残影。非 inpaint 模型没有专门的 mask 注入，
+  强度太低时「原图信息」压过「提示词」，改不动。
+- `0.7 – 0.88`：推荐区间。遮罩区基本重画，遮罩外保持稳定。
+- `> 0.9`：接近整幅重绘，遮罩外的稳定也会变差（此时还不如直接文生图）。
+
+### 8.5 尺寸怎么定
+
+改图的尺寸由底图决定，不由参数面板决定：
+
+- 选底图时读**像素**尺寸（不是 `NSImage.size`——那是点，2x 屏上只有像素的一半，
+  按它导出的遮罩会缩水一半）。
+- 底图边长不是族对齐倍数（32 / 64）时，按**最近**倍数取整，引擎把底图重采样到这个尺寸。
+  用「最近」而不是向下取整：1000 px 向下取整成 960 差 4%，取最近只差 0.6%。
+- 换模型和点档位都不会冲掉底图尺寸（`adoptDefaults` / `apply` 里回填）。
+  改图模式下档位只留步数。
+
+### 8.6 每次 run 都是自包含的
+
+`runs/<ts>/` 里同时有：`inputs/base.<ext>`（底图副本）、`inputs/mask.png`（遮罩）、
+`out.png`（结果）。「改了什么」只有三样摆在一起才讲得清，也方便事后复盘。
+出图后点「继续改这张」会把结果直接接成下一轮底图，改多处细节不必反复选文件。
+
+### 8.7 这条链路上踩到的坑（都真实发生过）
+
+- **遮罩 PNG 与出图同目录** → 被当成产物，自检拿底图和遮罩比，报 126/151。
+- **`--img-cfg-scale` 不能用**：源码里它只对 inpaint / edit 专用模型生效，其它模型
+  传了会直接抛 `sample.guidance.img_cfg is not supported by this model with these inputs`。
+- **`--hires` 与 mask 叠加未验证**：源码有 `hires_mask` 分支，但没实测，应用在改图模式下
+  一律不传 hires，避免把两个未验证的东西叠一起。
+- **SwiftUI DragGesture 不适用于画笔**：快速拖动会丢采样点，画出来是断续的珠子，
+  所以遮罩画布是 `NSView` + `mouseDown/Dragged/Up`。
+
+## 9. 无人值守自测
 
 ```sh
 MM_IMG=moss-base-q4 MM_IMG_PROMPT="一只橘猫趴在木桌上" MM_IMG_EXIT=1 \
@@ -242,6 +321,24 @@ MM_IMG=moss-base-q4 MM_IMG_PROMPT="一只橘猫趴在木桌上" MM_IMG_EXIT=1 \
 ```
 
 与界面共用同一套参数组装与日志解析，用来复现「一直转圈不出图」这类只在界面上可见的问题。
+
+改图另有专用入口，跑完连自检数值一起打印：
+
+```sh
+MM_EDIT=~/Downloads/MindModel/images/moss/runs/<ts>/out.png \
+MM_EDIT_RECT="0.30,0.42,0.32,0.20" MM_EDIT_STRENGTH=0.75 MM_EDIT_EXIT=1 \
+MM_EDIT_PROMPT="a stone gate ..., a small lamp hanging inside the archway" \
+  ./build/MindModel.app/Contents/MacOS/MindModel
+# -> MM_EDIT_RESULT OK path=.../out.png elapsed=171.5s mask=.../inputs/mask.png
+#    report=遮罩内差异 13.2 · 遮罩外 1.1（遮罩占画面 9%）—— 只改了遮罩区，符合预期
+```
+
+`MM_EDIT_RECT` 会走 `MaskStroke.fill` 合成笔画，再交给**真实的 MaskRenderer** 渲染，
+而不是塞一段现成 PNG——否则要验的东西（坐标翻转、半径换算、单点/多点分支）就被绕过去了。
+
+截图回归用：`MM_TAB=image MM_IMG_MODE=edit MM_IMG_BASE=<图片>` 可直接落在改图面板，
+并填好底图与示例遮罩。
+
 
 ### 5.6.2 蒸馏档是 1024 大图的最优加速路径
 
