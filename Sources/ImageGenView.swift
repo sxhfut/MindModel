@@ -472,6 +472,11 @@ struct ImageGenView: View {
                             Text(String(format: "%.1fs", st.elapsed)).font(.system(size: 12, design: .monospaced))
                                 .foregroundStyle(.secondary)
                         }
+                        if let b = st.costBreakdown {
+                            Text(b).font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(.tertiary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                 }
             }

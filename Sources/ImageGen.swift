@@ -233,12 +233,17 @@ struct ImgModel: Identifiable, Equatable {
     /// 沿用族默认的 30 步 / 3.0 会得到过曝且慢一倍的结果。
     var stepsOverride: Int? = nil
     var cfgOverride: Double? = nil
+    /// 采样器覆盖。少步蒸馏模型对采样器是敏感的：实测 8 步蒸馏配 dpm++2m 会过饱和、
+    /// 发脆、树叶变噪点，配 euler 才干净。所以这类条目必须把采样器钉死，
+    /// 不能跟着族默认走——族默认会随优化调整，钉不死就会在某次调整后悄悄劣化。
+    var samplerOverride: String? = nil
 
     /// 实际生效的采样默认值。
     var effectiveDefaults: (steps: Int, cfg: Double, sampler: String, size: Int) {
         var d = family.defaults
         if let s = stepsOverride { d.steps = s }
         if let c = cfgOverride { d.cfg = c }
+        if let m = samplerOverride { d.sampler = m }
         return d
     }
 
@@ -363,11 +368,12 @@ enum ImgCatalog {
                              bytes: 1_189_176_800,
                              localName: "moss-8step-dmd.safetensors"),
             ],
-            note: "把 30 步压到 8 步、cfg 1.0，出图快约 4 倍。注意：作者原始配方还需要 time_embedding 替换与自定义 data-space DMD 采样器，sd.cpp 这两样都没有，这里走的是普通 LoRA 通道——格式兼容（756/756 张量全部命中），但不是作者原始配方，复杂提示词的保真度可能不如 30 步。",
+            note: "把 30 步压到 8 步、cfg 1.0，768² 实测 56 秒（常规 20 步要 136 秒），画面干净但纹理略柔。注意两点：① 作者原始配方还需要 time_embedding 替换与自定义 data-space DMD 采样器，sd.cpp 这两样都没有，这里走的是普通 LoRA 通道——格式兼容（756/756 张量全部命中），但不是作者原始配方；② **必须配 euler**，换成 dpm++2m 会过饱和、发脆、树叶变噪点（实测对比度 63.4 vs 55.2，天空出现色块），不要因为「看着更锐」就用。",
             evidence: "实测：sd-cli 报「diffusion: (756 / 756) LoRA tensors have been applied」；512²/8 步/cfg 1.0 用时 16 秒出图。",
             commercialUse: true,
             stepsOverride: 8,
-            cfgOverride: 1.0),
+            cfgOverride: 1.0,
+            samplerOverride: "euler"),
 
         // ── MOSS-Image 去审查（本机合并成独立权重）────────────────────────
         // 这条不是「下载」，是「原料 + 配方」：把社区 LoRA 按作者强度融进去噪器，
@@ -707,6 +713,12 @@ final class ImageGenState: ObservableObject {
         guard !defaultsSeeded else { return }
         defaultsSeeded = true
         adoptDefaults(for: selected)
+        // 启动落在「标准 768」而不是族默认的 1024²/30 步。
+        // 理由不是省事，是实测：768²/20 步 dpm++2m 的每单位面积细节指数 0.147，
+        // 与 1024²/30 步的 0.145 持平，但耗时 136s vs 324s（2.4 倍差）。
+        // 1024 多出来的像素买的是「画幅更大」，不是「纹理更细」。
+        // 用户想要大图，点一下「精修 1024」即可，但不必默认就付这个时间。
+        apply(.standard, for: selected)
     }
 
     // 清单与选择
@@ -740,6 +752,27 @@ final class ImageGenState: ObservableObject {
     @Published var measured: (px: Int, secPerStep: Double)? = nil
     /// 本次运行中引擎最近报告的每步秒数（来自进度行的 s/it）。
     @Published var liveStepSec: Double = 0
+
+    /// 耗时构成（秒）。sd.cpp 会分别打印 encode_prompt / sample / vae_decode 的耗时，
+    /// 加载走 mmap 只要 1 秒左右。把它们分开显示，才能回答「为什么这么慢」——
+    /// 实测采样占 95%，加载根本不是瓶颈，用户凭感觉容易怪到加载上。
+    @Published var tEncode: Double = 0
+    @Published var tSample: Double = 0
+    @Published var tDecode: Double = 0
+    @Published var tLoad: Double = 0
+
+    /// 一句话总结时间花在哪。只报真实量到的阶段，没量到的不编。
+    var costBreakdown: String? {
+        var parts: [String] = []
+        if tLoad > 0 { parts.append(String(format: "加载 %.1fs", tLoad)) }
+        if tEncode > 0 { parts.append(String(format: "编码 %.1fs", tEncode)) }
+        if tSample > 0 { parts.append(String(format: "采样 %.1fs", tSample)) }
+        if tDecode > 0 { parts.append(String(format: "解码 %.1fs", tDecode)) }
+        guard parts.count >= 2 else { return nil }
+        let total = tLoad + tEncode + tSample + tDecode
+        let share = total > 0 ? tSample / total * 100 : 0
+        return parts.joined(separator: " · ") + String(format: "（采样占 %.0f%%）", share)
+    }
 
     /// 按实测值外推到当前尺寸的预计耗时（秒）。没有实测值时返回 nil，界面不显示估算。
     var estimatedSeconds: Double? {
@@ -856,7 +889,14 @@ final class ImageGenState: ObservableObject {
         let base = m.effectiveDefaults
         options.width = p.size
         options.height = p.size
-        options.steps = p.steps(base: base.steps)
+        // 蒸馏模型的步数是模型固有属性，不是「画质档位」——8 步蒸馏的调度就是按 8 步训的，
+        // 预设按比例放大成 12 步会破坏它的调度（配 cfg 1.0 时更容易发散）。
+        // 这类条目只让预设改尺寸，不改步数。
+        if m.stepsOverride != nil {
+            options.steps = base.steps
+        } else {
+            options.steps = p.steps(base: base.steps)
+        }
         options.align(multiple: m.family.sizeMultiple)
     }
 
@@ -1075,6 +1115,7 @@ final class ImageGenState: ObservableObject {
         progress = 0
         liveStepSec = 0
         warmupNote = nil
+        tEncode = 0; tSample = 0; tDecode = 0; tLoad = 0
         let m = selected
         guard let bin = runtimePath ?? ImgRuntime.binaryPath() else {
             error = "找不到生图运行时 sd-cli。请重新构建应用（./build.sh），或在「运行时」卡片里点安装。"
@@ -1213,7 +1254,22 @@ final class ImageGenState: ObservableObject {
                 }
             }
             if s.contains("decod") || s.contains("VAE") { status = "解码 VAE…" }
+            // 分段耗时。sd.cpp 的行格式固定为 "xxx completed in 12.34 s" /
+            // "loading tensors completed, taking 1.02s"，所以只认这几个关键词。
+            if let v = Self.seconds(after: "sample completed in", in: s) { tSample = v; status = "采样完成" }
+            if let v = Self.seconds(after: "vae_decode completed in", in: s) { tDecode = v }
+            if let v = Self.seconds(after: "encode_prompt completed in", in: s) { tEncode = v }
+            if let v = Self.seconds(after: "loading tensors completed, taking", in: s) { tLoad = max(tLoad, v) }
         }
+    }
+
+    /// 从一行日志里取出关键词后面的秒数。找不到就返回 nil，不做猜测。
+    private nonisolated static func seconds(after key: String, in line: String) -> Double? {
+        guard let r = line.range(of: key) else { return nil }
+        let tail = line[r.upperBound...].trimmingCharacters(in: .whitespaces)
+        let num = tail.prefix { $0.isNumber || $0 == "." }
+        guard let v = Double(num), v >= 0 else { return nil }
+        return v
     }
 
     /// 去掉 CSI / OSC 转义序列。手写而不是引第三方：只处理 \x1b[ 与 \x1b] 两类，
@@ -1285,7 +1341,11 @@ final class ImageGenState: ObservableObject {
             return
         }
         progress = 1
-        status = "完成 · \(String(format: "%.1f", elapsed))s · \(files.count) 张"
+        // 退出码 0 却没有图：不能只报「完成 · 0 张」，那等于什么都没说。
+        // 实测遇到过一次（同参数重跑就正常），所以至少要把日志尾巴留给用户判断。
+        let tail = log.split(separator: "\n").suffix(6).joined(separator: "\n")
+        status = "完成但无产物 · \(String(format: "%.1f", elapsed))s"
+        error = "sd-cli 正常退出（退出码 0），但输出目录里没有图像。末几行日志：\n\(tail.isEmpty ? "（无输出）" : tail)"
     }
 
     func cancel() {
