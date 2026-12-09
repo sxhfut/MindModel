@@ -339,6 +339,21 @@ final class AppState: ObservableObject {
     @Published var agentConfirmChoice: Bool? = nil
     private var agentTask: Task<Void, Never>?
 
+    // 智能体引擎：内置工具环 或 外部 dsh 子进程
+    @Published var agentEngine: AgentEngine = .builtin {
+        didSet { UserDefaults.standard.set(agentEngine.rawValue, forKey: "mm.agentEngine") }
+    }
+    /// 本机 dsh 的探测结果（nil = 没装）。启动时探一次，装了才在界面给出选项。
+    @Published var dshAvailable: DSHLocation?
+    /// dsh 会话状态（running / idle），只用于界面显示
+    @Published var dshStatus = ""
+    private var dshClient: DSHClient?
+
+    /// 当前选中的推理后端端点（不是 LLMBackend 包装，要拿到 apiKey 与 kind）
+    var activeEndpoint: BackendEndpoint {
+        backends.first { $0.id == activeBackendID } ?? backends.first ?? .ollama
+    }
+
     let ctxOptions = [4096, 8192, 16384, 32768, 65536, 131072]
 
     /// 离屏截图模式。AppKit 支撑的控件（TextField / segmented Picker / Stepper / 拖放区）
@@ -366,6 +381,20 @@ final class AppState: ObservableObject {
            let f = ModelFormat(rawValue: fmt) {
             modelFormat = f
         }
+        if let eng = UserDefaults.standard.string(forKey: "mm.agentEngine"),
+           let e = AgentEngine(rawValue: eng) {
+            agentEngine = e
+        }
+        // dsh 探测是同步的文件系统扫描（几毫秒），放 init 里可以接受：
+        // 界面要靠它决定「DeepSeek Harness」这个选项是否可选。
+        probeDSH()
+    }
+
+    /// 探测本机是否装了 dsh。没装就把引擎退回内置，避免用户选了跑不起来。
+    func probeDSH() {
+        let loc = DSHLocation.discover()
+        dshAvailable = loc
+        if loc == nil && agentEngine == .dsh { agentEngine = .builtin }
     }
 
     private func saveModelFormat() {
@@ -2576,10 +2605,99 @@ final class AppState: ObservableObject {
         }
     }
 
+    // MARK: 智能体 · dsh 引擎
+
+    /// 用外部 dsh 子进程跑任务。
+    ///
+    /// 与内置引擎的差别不是「换个模型」，而是换整套运行时：dsh 那边有计划模式、
+    /// 子代理、持久 bash、技能、上下文压缩、可恢复会话。我们这边只做三件事：
+    /// 起进程、发任务、把事件流渲染成行。
+    func runAgentDSH(task: String) {
+        guard let loc = dshAvailable ?? DSHLocation.discover() else {
+            agentError = "本机没找到 dsh。先装 Node，再跑一次 npx @deepseek-ai/dsh --version，然后点「重新探测」。"
+            return
+        }
+        dshAvailable = loc
+        let ep = activeEndpoint
+        let model = agentModel
+        let cwd = agentCwd
+        let root = NSHomeDirectory() + "/Library/Application Support/MindModel/dsh-sessions"
+
+        let patch: String
+        do {
+            patch = try DSHClient.writePatch(model: model, sessionsRoot: root)
+        } catch {
+            agentError = "写 dsh 覆盖层失败：\(error.localizedDescription)"
+            return
+        }
+
+        agentBusy = true
+        agentError = nil
+        agentSteps = []
+        dshStatus = "启动中"
+        let client = DSHClient(location: loc, cwd: cwd, patchPath: patch,
+                               env: DSHClient.environment(for: ep))
+        client.currentModel = model
+        do {
+            try client.start()
+        } catch {
+            agentError = "启动 dsh 失败：\(error.localizedDescription)"
+            agentBusy = false
+            dshStatus = ""
+            return
+        }
+        dshClient = client
+        agentSteps.append(AgentStep(kind: .thought, title: "dsh 启动", detail: """
+        dsh \(loc.version) · profile \(loc.profile)
+        模型 \(model) · 后端 \(ep.label)
+        工作目录 \(cwd)
+        """))
+
+        // sessionId 必须唯一。dsh 的会话是持久化的，复用同一个 id 会报
+        // `session "x" already exists` —— 那是「续聊」的入口，不是普通对话。
+        let sessionId = "mm-" + UUID().uuidString.lowercased()
+
+        client.run(task: task, sessionId: sessionId) { [weak self] u in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                switch u {
+                case .ready(let v):
+                    self.dshStatus = "已就绪"
+                    self.agentSteps.append(AgentStep(
+                        kind: .thought, title: "握手完成",
+                        detail: "deepseek-harness-sdk-runtime \(v)"))
+                case .step(let s):
+                    self.agentSteps.append(s)
+                case .status(let st):
+                    self.dshStatus = st
+                case .finished(let ok, let msg):
+                    if !ok { self.agentError = msg }
+                    self.agentBusy = false
+                    self.dshStatus = ""
+                    self.dshClient?.stop()
+                    self.dshClient = nil
+                }
+            }
+        }
+
+        // 握手看门狗：子进程可能因 node 版本/插件缺失静默退出，
+        // 不设兜底的话界面会永远停在「启动中」。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 45) { [weak self] in
+            guard let self, self.agentBusy, self.dshStatus == "启动中" else { return }
+            self.agentError = "dsh 45 秒内没有完成握手，已终止。检查 Node 版本与 dsh 安装。"
+            self.dshClient?.stop()
+            self.dshClient = nil
+            self.dshStatus = ""
+            self.agentBusy = false
+        }
+    }
+
     /// 跑一轮智能体：模型可以反复调用工具，直到给出最终答复或步数用尽。
     func runAgent(task: String) {
         guard !agentBusy else { return }
         guard !agentModel.isEmpty else { agentError = "先选一个模型"; return }
+        // 引擎分派：dsh 走外部子进程（协议见 DSHBridge.swift），内置走下面的工具环
+        if agentEngine == .dsh { runAgentDSH(task: task); return }
         agentBusy = true
         agentError = nil
         agentSteps = []
@@ -2733,6 +2851,11 @@ final class AppState: ObservableObject {
     func stopAgent() {
         agentTask?.cancel()
         agentTask = nil
+        // dsh 是外部子进程，取消 Task 杀不掉它：必须显式 terminate，
+        // 否则每点一次「停止」就在后台多留一个 node 进程。
+        dshClient?.stop()
+        dshClient = nil
+        dshStatus = ""
         agentBusy = false
     }
 

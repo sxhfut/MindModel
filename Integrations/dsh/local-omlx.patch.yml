@@ -1,0 +1,25 @@
+# 把 DSH 的默认模型指向本机 OpenAI 兼容端点（oMLX / Ollama），并给 SDK 会话一个独立落盘根。
+#
+# 用法：
+#   DEEPSEEK_BASE_URL=http://127.0.0.1:8099/v1 DEEPSEEK_API_KEY=<key> \
+#   node <dsh>/lib/bin.js --profile mindmodel-sdk --patch local-omlx.patch.yml
+#
+# 这是一个 top-level YAML 数组的 loader patch：只覆盖 id 命中的插件 config，
+# 不写 name 表示「改已存在的那个插件」，不需要重装任何插件包。
+
+- id: agent-default-model
+  config:
+    provider: deepseek-official
+    model: qwen3-30b-a3b
+
+# 为什么必须改 sessions.root：
+# sdk-minimal 捆绑的 dsh-session-persistence-jsonl 配置为 compression: none，
+# 而 web/desktop profile 往 ~/.dsh/sessions 写的是 *.jsonl.zstd。
+# 两个后端共用一个根目录时，打开旧会话会报
+#   `session artifact "...jsonl.zstd" uses .jsonl.zstd, but this backend is
+#    configured for compression "none"; use a separate root or select the
+#    matching compression mode`
+# 分根是最省事、也最不互相影响的做法：MindModel 的智能体会话单独一堆。
+- id: sessions
+  config:
+    root: !!js (process.env.DSH_MM_SESSIONS ?? (process.env.HOME + '/.dsh/sessions-mindmodel'))

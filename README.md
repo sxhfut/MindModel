@@ -192,6 +192,47 @@ OpenAI 兼容端点；对话页标题栏也有一个快捷切换。
 
 细节见 `docs/backends.md`。
 
+## 智能体（两套引擎）
+
+「智能体」页有两套引擎，不是替换关系：
+
+| | 内置 | DeepSeek Harness |
+|---|---|---|
+| 实现 | `Sources/Agent.swift`，App 内直接跑 | `Sources/DSHBridge.swift`，外部 dsh 子进程 |
+| 依赖 | 无 | Node + `@deepseek-ai/dsh` |
+| 工具 | 6 个（读/写/列/搜/联网/命令） | fs、bash、grep/glob、web、技能、子代理、工作流 |
+| 步数 | 上限 12 | dsh 自己的循环（带中途压缩） |
+| 权限 | 写/命令前弹窗确认 | dsh 沙箱策略（SDK profile 无交互确认） |
+| 会话 | 单轮 | 持久化，可续聊 |
+| 适合 | 小任务、要逐步确认、不想装 Node | 长任务、多工具组合、要可审计轨迹 |
+
+**默认仍是内置。** 没装 dsh 时界面上不会出现第二个选项。
+
+dsh 是 Node 运行时，所以桥的是**协议**不是实现：stdin/stdout 上的
+newline-delimited JSON-RPC 2.0，整个协议只有三个请求（`initialize` /
+`session/prompt` / `shutdown`）加四个通知（`session.event` / `session.status` /
+`subagent.started` / `subagent.finished`）。
+
+关键一点：dsh 的模型可指向本地。它的 LLM 适配器读 `$DEEPSEEK_BASE_URL`，
+形状是 OpenAI chat/completions，所以 Ollama 与 oMLX 都能接，跟着「推理后端」开关走：
+
+```bash
+# 一次性建 profile
+npx @deepseek-ai/dsh --profile mindmodel-sdk --from-default-profile sdk-minimal --dump-config
+
+# 验证协议本身（JS 探针）
+DEEPSEEK_BASE_URL=http://127.0.0.1:8099/v1 DEEPSEEK_API_KEY=<key> \
+  node Integrations/dsh/probe.mjs "只回答两个字：在线"
+
+# 验证 Swift 侧的桥（App 里真正跑的代码）
+DSH_CWD=/tmp/某目录 build/tools/dshrun "读 data.txt 第一行，只回答内容"
+```
+
+两条命令不可互相替代：探针验协议，`dshrun` 验桥。事件映射、帧判别、覆盖层生成
+与端点拼装共 66 项断言，夹具是真实抓下的协议帧（`tools/DSHTests/fixtures/`）。
+
+已知限制、踩坑记录与实测数据见 `docs/dsh-integration.md`。
+
 ## 架构
 
 一套算法，三种壳。内核是 Rust 纯逻辑，外层 Tauri 桌面 / 浏览器兜底 / CLI 三种入口共用同一份前端：
@@ -299,6 +340,8 @@ MindModel/
 │   ├── GGUF.swift       GGUF 头部解析：量化、参数量、KV、分片、mmproj
 │   ├── Advisor.swift    预算/需求/速度/能力分/任务合成
 │   ├── Agent.swift      智能体工具层：读文件/列目录/搜索/写文件/跑命令
+│   ├── Backends.swift   推理后端抽象：Ollama 原生与 OpenAI 兼容两套线协议
+│   ├── DSHBridge.swift  DeepSeek Harness 桥：子进程 + JSON-RPC + 事件映射
 │   ├── HFSearch.swift   在线模型搜索：HuggingFace + 魔搭 GGUF（零依赖 URLSession）
 │   ├── MSDownload.swift 分段并发下载：断点续传、校验、批量队列
 │   ├── ModelNameDecoder.swift  模型名里的术语解析：参数量/量化/精度/能力后缀
@@ -319,7 +362,8 @@ MindModel/
 ├── tools/gen_models_toml.py  从 Catalog.swift 生成 models.toml
 ├── Tools/IconGen.swift  应用图标生成器（Core Graphics，无外部素材）
 ├── AppIcon.icns         成品图标（iconset 由 make-icon.sh 现场生成，不入库）
-├── docs/                界面截图 + GitHub Pages 主页
+├── docs/                界面截图 + GitHub Pages 主页 + 后端与 dsh 集成说明
+├── Integrations/dsh/    dsh 探针（probe.mjs）与覆盖层示例，独立于 App 可单独跑
 ├── DESIGN.md            跨平台设计与算法说明
 ├── build.sh             编译 + 打包 .app（含 binary plist / 签名 / 图标）
 ├── make-dmg.sh          hdiutil 打包可分发 DMG + 卷内核验

@@ -27,7 +27,7 @@ swiftc -O -swift-version 5 \
   Sources/ModelNameDecoder.swift Sources/ModelNameViews.swift Sources/OnlineFit.swift \
   Sources/LabInfo.swift Sources/Report.swift Sources/AboutView.swift \
   Sources/ImageGen.swift Sources/ImageGenView.swift Sources/MaskCanvas.swift \
-  Sources/Backends.swift \
+  Sources/Backends.swift Sources/DSHBridge.swift \
   -o "$APP/Contents/MacOS/MindModel"
 
 echo "==> 生图运行时"

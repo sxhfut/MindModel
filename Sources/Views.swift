@@ -3229,6 +3229,11 @@ struct ChatView: View {
 struct AgentView: View {
     @EnvironmentObject var s: AppState
 
+    /// 没装 dsh 就只给内置引擎，避免出现「选了但跑不起来」的选项。
+    private var availableEngines: [AgentEngine] {
+        s.dshAvailable == nil ? [AgentEngine.builtin] : AgentEngine.allCases
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             // 输入区
@@ -3236,6 +3241,57 @@ struct AgentView: View {
                 VStack(alignment: .leading, spacing: 10) {
                     SectionHead(title: "交给模型一件事",
                                 sub: "它会自己拆步骤、调用工具、把结果拼成答复。工具在后台执行，每一步都记录在下面。")
+
+                    // 引擎选择。只在装了 dsh 时才出现第二个选项：
+                    // 没装却给一个选了就跑不起来的按钮，比不给更糟。
+                    HStack(spacing: 8) {
+                        Text("引擎").font(.system(size: 12)).foregroundStyle(.secondary)
+                        if s.snapshot {
+                            // 分段 Picker 是 AppKit 控件，离屏渲染会画成黄色 ⊗，
+                            // 截图模式按真实选中态画一个等高的静态替身。
+                            HStack(spacing: 0) {
+                                ForEach(availableEngines) { e in
+                                    Text(e.label)
+                                        .font(.system(size: 11, weight: e == s.agentEngine ? .semibold : .regular))
+                                        .foregroundStyle(e == s.agentEngine ? Color.white : Color.secondary)
+                                        .padding(.horizontal, 12)
+                                        .frame(height: 20)
+                                        .background(e == s.agentEngine ? T.accent : Color.clear)
+                                }
+                            }
+                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .strokeBorder(T.line, lineWidth: 0.7))
+                        } else {
+                            Picker("", selection: $s.agentEngine) {
+                                ForEach(availableEngines) { e in
+                                    Text(e.label).tag(e)
+                                }
+                            }
+                            .labelsHidden().pickerStyle(.segmented)
+                            .frame(width: 280).controlSize(.small)
+                            .help(s.agentEngine.hint)
+                        }
+                        if s.agentEngine == .dsh {
+                            if let loc = s.dshAvailable {
+                                Badge(text: "dsh \(loc.version)", color: T.good)
+                                Text(loc.profile).font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                Badge(text: "未安装", color: T.warn)
+                            }
+                            if !s.dshStatus.isEmpty {
+                                Text(s.dshStatus).font(.system(size: 11))
+                                    .foregroundStyle(s.dshStatus == "running" ? T.accent : .secondary)
+                            }
+                        }
+                        Spacer()
+                    }
+
+                    Text(s.agentEngine.hint)
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
                     HStack(spacing: 8) {
                         Picker("", selection: $s.agentModel) {
                             Text("选择模型").tag("")
@@ -3288,7 +3344,15 @@ struct AgentView: View {
                     }
 
                     HStack(spacing: 8) {
-                        if s.snapshot {
+                        if s.agentEngine == .dsh {
+                            // dsh 子进程自带权限与沙箱策略（sdk-minimal 里是
+                            // danger-full-access + workspaceRoot=cwd），
+                            // 我们不能在它外面再拦一层——拦了它自己也看不见确认框。
+                            Image(systemName: "info.circle").font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                            Text("dsh 自己管权限与沙箱，工作目录即其 workspace 根")
+                                .font(.system(size: 12)).foregroundStyle(.secondary)
+                        } else if s.snapshot {
                             HStack(spacing: 6) {
                                 Image(systemName: s.agentAllowWrite ? "checkmark.square.fill" : "square")
                                     .font(.system(size: 13))
@@ -3315,7 +3379,9 @@ struct AgentView: View {
                     if let e = s.agentError {
                         Text(e).font(.system(size: 12)).foregroundStyle(T.bad)
                     }
-                    Text("开关关着时，模型要写文件或跑命令会先弹窗问你是否放行；纯读操作（读文件、列目录、搜索）不需要授权。")
+                    Text(s.agentEngine == .dsh
+                         ? "dsh 的权限由它自己的沙箱策略决定，应用不再在中间拦一层——外面拦了，dsh 内部也看不见确认框，只会互相打架。"
+                         : "开关关着时，模型要写文件或跑命令会先弹窗问你是否放行；纯读操作（读文件、列目录、搜索）不需要授权。")
                         .font(.system(size: 12)).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }

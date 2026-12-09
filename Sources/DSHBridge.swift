@@ -1,0 +1,510 @@
+import Foundation
+
+// MARK: - 智能体引擎
+//
+// 两套引擎并存，不是替换关系：
+//
+//   .builtin —— 本文件之外的 Agent.swift，直接在 App 内跑
+//               「Ollama/OpenAI function calling + 6 个内置工具」，最多 12 步。
+//               优点是零依赖、每一步都能弹窗确认；缺点是能力天花板低：
+//               没有子代理、没有持久 shell、没有中途压缩、脚本一长就散架。
+//
+//   .dsh    —— DeepSeek Harness（@deepseek-ai/dsh）作为**子进程**跑，
+//               通过 stdin/stdout 上的 newline-delimited JSON-RPC 2.0 驱动。
+//               计划模式、子代理、持久 bash、技能、上下文压缩、会话续聊都在它那边。
+//
+// 为什么不把 dsh 的推理也搬进来：它是 Node/TypeScript 运行时，230+ 个插件包，
+// 用 Swift 复刻没有意义。桥接的是**协议**，不是实现。
+//
+// 协议面极小（实测 @deepseek-ai/dsh 0.1.5-rc.2 / sdk-minimal）：
+//   客户端 → 服务端：initialize / session/prompt / shutdown
+//   服务端 → 客户端：session.event / session.status / subagent.started / subagent.finished
+// 所以整个桥不到 500 行，且解析全部是可单测的纯函数。
+
+/// 智能体引擎选择。
+enum AgentEngine: String, CaseIterable, Identifiable {
+    case builtin
+    case dsh
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .builtin: return "内置"
+        case .dsh: return "DeepSeek Harness"
+        }
+    }
+
+    var hint: String {
+        switch self {
+        case .builtin:
+            return "App 内自己跑的工具环：读/写/列/搜/联网/命令，最多 12 步。零依赖，但能力有限。"
+        case .dsh:
+            return "外部 dsh 子进程驱动：计划模式、子代理、持久 shell、技能、上下文压缩、会话续聊。需要本机有 Node 与 dsh。"
+        }
+    }
+}
+
+// MARK: - dsh 定位
+
+/// 一处 dsh 安装。`binJS` 是 dsh 包的入口脚本，`node` 是跑它的解释器。
+struct DSHLocation {
+    var node: String
+    var binJS: String
+    var version: String
+    var profile: String
+
+    /// 候选 node：GUI 应用的 PATH 只有 /usr/bin:/bin:/usr/sbin:/sbin，
+    /// 不能指望 `node` 直接可执行，必须逐个探。
+    static func nodeCandidates() -> [String] {
+        var out: [String] = []
+        if let e = ProcessInfo.processInfo.environment["DSH_NODE"], !e.isEmpty { out.append(e) }
+        out.append("/opt/homebrew/bin/node")
+        out.append("/usr/local/bin/node")
+        out.append(NSHomeDirectory() + "/.workbuddy/binaries/node/versions/22.23.4-6/bin/node")
+        out.append("/usr/bin/node")
+        return out
+    }
+
+    /// 候选 dsh 入口。npx 缓存里的路径带哈希，只能扫；
+    /// 按修改时间倒序，取最近用过的那个（用户升级后新目录自然排在前面）。
+    static func binCandidates() -> [String] {
+        var out: [String] = []
+        if let e = ProcessInfo.processInfo.environment["DSH_BIN"], !e.isEmpty { out.append(e) }
+
+        let npx = NSHomeDirectory() + "/.npm/_npx"
+        if let dirs = try? FileManager.default.contentsOfDirectory(atPath: npx) {
+            let found = dirs.compactMap { d -> (String, Date)? in
+                let p = npx + "/" + d + "/node_modules/@deepseek-ai/dsh/lib/bin.js"
+                guard FileManager.default.fileExists(atPath: p) else { return nil }
+                let m = (try? FileManager.default.attributesOfItem(atPath: p))?[.modificationDate] as? Date
+                return (p, m ?? .distantPast)
+            }
+            out.append(contentsOf: found.sorted { $0.1 > $1.1 }.map { $0.0 })
+        }
+
+        out.append("/opt/homebrew/lib/node_modules/@deepseek-ai/dsh/lib/bin.js")
+        out.append("/usr/local/lib/node_modules/@deepseek-ai/dsh/lib/bin.js")
+        return out
+    }
+
+    /// 探测本机可用的 dsh；返回 nil 表示没装。
+    static func discover(profile: String = "mindmodel-sdk") -> DSHLocation? {
+        let fm = FileManager.default
+        let node = nodeCandidates().first { fm.isExecutableFile(atPath: $0) }
+        let bin = binCandidates().first { fm.fileExists(atPath: $0) }
+        guard let node, let bin else { return nil }
+
+        // 版本号从 package.json 读，读不到就标 unknown（不影响运行）
+        var version = "unknown"
+        let pkg = ((bin as NSString).deletingLastPathComponent as NSString).deletingLastPathComponent + "/package.json"
+        if let d = fm.contents(atPath: pkg),
+           let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+           let v = o["version"] as? String {
+            version = v
+        }
+        return DSHLocation(node: node, binJS: bin, version: version, profile: profile)
+    }
+}
+
+// MARK: - 帧解析（纯函数，可单测）
+
+/// 一行传输里的三种帧。协议里没有 batch，所以一条就是一条。
+enum DSHFrame: Equatable {
+    case response(id: Int, result: String?, errorCode: Int?, errorMessage: String?)
+    case notification(method: String)
+    case garbage
+
+    /// 把一行 JSON 判成响应 / 通知 / 垃圾。
+    /// 只解析出判别所需的最小信息；params 与 result 的细分交给上层按需再解一层，
+    /// 这样这个函数可以脱离 Foundation 的 JSONSerialization 之外的任何依赖被测试。
+    static func parse(_ line: String) -> DSHFrame {
+        let t = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty, let d = t.data(using: .utf8),
+              let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any]
+        else { return .garbage }
+
+        if let method = o["method"] as? String {
+            // 带 id 的 method 是「请求」（服务端反向调用），这里当前不会出现；
+            // 协议只有单向通知，所以一律按通知处理。
+            return .notification(method: method)
+        }
+        guard let id = o["id"] as? Int else { return .garbage }
+        if let err = o["error"] as? [String: Any] {
+            return .response(id: id,
+                             result: nil,
+                             errorCode: err["code"] as? Int,
+                             errorMessage: err["message"] as? String)
+        }
+        var result: String?
+        if let r = o["result"],
+           let rd = try? JSONSerialization.data(withJSONObject: r, options: [.sortedKeys]) {
+            result = String(data: rd, encoding: .utf8)
+        }
+        return .response(id: id, result: result, errorCode: nil, errorMessage: nil)
+    }
+}
+
+// MARK: - 事件 → 界面步骤（纯函数，可单测）
+
+/// 把 dsh 的 session.event 翻译成界面上那一行。返回 nil = 不渲染（噪音事件）。
+///
+/// 事件信封实测形状：
+///   { "type": "assistant/message", "seq": 9, "time": 1796775965808,
+///     "data": { "turn": 1, "step": 1, "message": { "role": "assistant",
+///       "content": [ { "type": "tool-call", "id": "call_x", "name": "bash",
+///                      "arguments": "{\"command\": \"wc -l f\"}" } ],
+///       "source": { "kind": "model", "provider": "...", "model": "..." } } } }
+///
+/// 注意 `arguments` 是**JSON 字符串**而不是对象 —— 这是 dsh 的线格式，
+/// 按字典取会拿到 nil，工具参数就全丢了。
+enum DSHMapper {
+
+    /// 一个 assistant/message 可能同时含文字与多个工具调用，所以返回数组。
+    static func steps(from event: [String: Any]) -> [AgentStep] {
+        guard let type = event["type"] as? String,
+              let data = event["data"] as? [String: Any] else { return [] }
+
+        switch type {
+        case "turn/start":
+            let turn = data["turn"] as? Int ?? 0
+            return [AgentStep(kind: .thought, title: "第 \(turn) 轮", detail: "提交任务，模型开始规划。")]
+
+        case "assistant/message":
+            guard let msg = data["message"] as? [String: Any],
+                  let content = msg["content"] as? [[String: Any]] else { return [] }
+            var out: [AgentStep] = []
+            for block in content {
+                switch block["type"] as? String {
+                case "reasoning":
+                    if let t = block["text"] as? String, !t.isEmpty {
+                        out.append(AgentStep(kind: .thought, title: "思考", detail: clip(t, 4000)))
+                    }
+                case "tool-call":
+                    let name = block["name"] as? String ?? "?"
+                    let raw = block["arguments"] as? String ?? ""
+                    out.append(AgentStep(kind: .tool, title: "调用 \(name)",
+                                         detail: clip(prettyArgs(raw), 4000)))
+                case "text":
+                    if let t = block["text"] as? String, !t.isEmpty {
+                        out.append(AgentStep(kind: .answer, title: "答复", detail: t))
+                    }
+                default:
+                    break
+                }
+            }
+            return out
+
+        case "tool/result":
+            guard let msg = data["message"] as? [String: Any],
+                  let content = msg["content"] as? [[String: Any]],
+                  let first = content.first else { return [] }
+            let isError = (first["isError"] as? Bool) ?? false
+            let inner = first["content"] as? [[String: Any]] ?? []
+            let text = inner.compactMap { $0["text"] as? String }.joined(separator: "\n")
+            let callId = first["toolCallId"] as? String ?? ""
+            return [AgentStep(kind: .result,
+                              title: isError ? "工具失败" : "工具结果",
+                              detail: clip((text.isEmpty ? "（无输出）" : text)
+                                           + (callId.isEmpty ? "" : "\n[callId: \(callId)]"),
+                                           4000))]
+
+        case "subagent.started":
+            let child = data["childSessionId"] as? String ?? "?"
+            return [AgentStep(kind: .thought, title: "派生子代理",
+                              detail: "子会话 \(clip(child, 40)) 已创建。")]
+
+        case "subagent.finished":
+            let st = data["status"] as? String ?? "?"
+            return [AgentStep(kind: .result, title: "子代理结束", detail: "状态：\(st)")]
+
+        default:
+            // turn/end、step/start、step/end、request/header、request/context、
+            // session/title、agent/inbox/spliced 等一律不渲染，否则一屏全是噪音
+            return []
+        }
+    }
+
+    /// 工具参数是 JSON 字符串：能解就按 key 排序重排（好看且稳定），解不了就原样。
+    static func prettyArgs(_ raw: String) -> String {
+        guard !raw.isEmpty else { return "（无参数）" }
+        guard let d = raw.data(using: .utf8),
+              let o = try? JSONSerialization.jsonObject(with: d),
+              let rd = try? JSONSerialization.data(withJSONObject: o,
+                                                   options: [.prettyPrinted, .sortedKeys]),
+              let s = String(data: rd, encoding: .utf8) else { return raw }
+        return s
+    }
+
+    private static func clip(_ s: String, _ n: Int) -> String {
+        s.count > n ? String(s.prefix(n)) + "\n…（截断，共 \(s.count) 字符）" : s
+    }
+}
+
+// MARK: - 桥客户端
+
+/// 向界面回报的一次更新。
+enum DSHUpdate {
+    case ready(version: String)      // 握手成功
+    case step(AgentStep)             // 一行可见进展
+    case status(String)              // running / idle
+    case finished(ok: Bool, message: String)  // 收尾
+}
+
+/// 一个 dsh 子进程 + 一条 JSON-RPC 通道。
+///
+/// 全同步 + 回调的实现，刻意不用 async/await：stdout 的读循环天然是阻塞的，
+/// 用 continuation 去包反而要自己管锁和取消；回调版在 Swift 5 模式下更稳。
+final class DSHClient {
+
+    private let loc: DSHLocation
+    private let cwd: String
+    private let patchPath: String
+    private let env: [String: String]
+
+    private var proc: Process?
+    private var stdinFH: FileHandle?
+    private var buffer = Data()
+    private var nextID = 1
+    private var pending: [Int: (String?, Int?, String?) -> Void] = [:]
+    private let lock = NSLock()
+    private var finishedOnce = false
+
+    /// 每个请求的超时。工具环里一次模型调用可能很久，
+    /// 但握手与关停必须快速失败，否则界面会一直转圈。
+    var handshakeTimeout: TimeInterval = 30
+
+    init(location: DSHLocation, cwd: String, patchPath: String, env: [String: String]) {
+        self.loc = location
+        self.cwd = cwd
+        self.patchPath = patchPath
+        self.env = env
+    }
+
+    // MARK: 环境
+
+    /// 由当前选中的推理后端拼出 dsh 要的环境变量。
+    ///
+    /// dsh 的 LLM 适配器读 `DEEPSEEK_BASE_URL`，请求体是 OpenAI 的 chat/completions 形状。
+    /// Ollama 与 oMLX 都提供 `/v1/chat/completions`，所以同一套环境对两边都成立：
+    /// 智能体因此跟着「推理后端」这个开关走，不需要第二处配置。
+    static func environment(for endpoint: BackendEndpoint) -> [String: String] {
+        var e = ProcessInfo.processInfo.environment
+        // 注意：`normalizedBase` 对 ollamaNative 是**剥掉** /v1 的（给原生 /api/* 用），
+        // 但 dsh 走的是 OpenAI 形状，必须带 /v1 —— Ollama 的兼容端点在 /v1/chat/completions。
+        // 这里补回来，等于把「哪家要不要带 v1」这个坑在本层收掉，不再外泄。
+        let base = endpoint.kind == .openAICompat
+            ? endpoint.normalizedBase
+            : endpoint.normalizedBase + "/v1"
+        e["DEEPSEEK_BASE_URL"] = base
+        // Ollama 的 OpenAI 兼容端点不校验 key，给个占位；oMLX 要真的 key。
+        e["DEEPSEEK_API_KEY"] = endpoint.apiKey.isEmpty ? "local" : endpoint.apiKey
+        e["DSH_CONTEXT_WINDOW"] = "32768"
+        return e
+    }
+
+    /// 生成覆盖层：只覆盖「默认模型」与「会话落盘根」两处。
+    ///
+    /// 为什么不复用仓库里那份 local-omlx.patch.yml：那份是给人手动跑探针用的，
+    /// 模型名写死成 example；App 里模型名来自界面选择，必须每次按当前选择生成。
+    static func writePatch(model: String, sessionsRoot: String) throws -> String {
+        let dir = NSHomeDirectory() + "/Library/Application Support/MindModel"
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        let path = dir + "/dsh.patch.yml"
+        try patchYAML(model: model, sessionsRoot: sessionsRoot)
+            .write(toFile: path, atomically: true, encoding: .utf8)
+        return path
+    }
+
+    /// 覆盖层正文。抽成纯函数是为了能单测：YAML 缩进错一格，
+    /// dsh 会静默忽略整条 patch（config 不生效但不报错），排查起来极费劲。
+    static func patchYAML(model: String, sessionsRoot: String) -> String {
+        """
+        # 由 MindModel 生成的覆盖层。改动会在下一次启动智能体时被覆盖，不要手改。
+        - id: agent-default-model
+          config:
+            provider: deepseek-official
+            model: \(model)
+
+        # sdk-minimal 的 dsh-session-persistence-jsonl 是 compression: none，
+        # 而 web/desktop profile 往 ~/.dsh/sessions 写 *.jsonl.zstd。
+        # 两个后端共用同一根目录会报
+        #   `session artifact "...jsonl.zstd" uses .jsonl.zstd, but this backend
+        #    is configured for compression "none"; use a separate root or select
+        #    the matching compression mode`
+        # 所以智能体会话单独一堆。
+        - id: sessions
+          config:
+            root: \(sessionsRoot)
+        """
+    }
+
+    // MARK: 生命周期
+
+    func start() throws {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: loc.node)
+        var args = [loc.binJS, "--profile", loc.profile]
+        if !patchPath.isEmpty { args += ["--patch", patchPath] }
+        p.arguments = args
+        p.currentDirectoryURL = URL(fileURLWithPath: cwd)
+        p.environment = env
+
+        let inPipe = Pipe(), outPipe = Pipe(), errPipe = Pipe()
+        p.standardInput = inPipe
+        p.standardOutput = outPipe
+        p.standardError = errPipe
+        stdinFH = inPipe.fileHandleForWriting
+
+        outPipe.fileHandleForReading.readabilityHandler = { [weak self] fh in
+            let d = fh.availableData
+            guard !d.isEmpty else { return }
+            self?.consume(d)
+        }
+        // stderr 里有推理流与诊断；只把看着像错误的行往界面递，避免刷屏
+        errPipe.fileHandleForReading.readabilityHandler = { [weak self] fh in
+            let d = fh.availableData
+            guard !d.isEmpty, let s = String(data: d, encoding: .utf8) else { return }
+            for line in s.split(separator: "\n") where line.count < 400 {
+                let l = String(line)
+                if l.lowercased().contains("error") || l.contains("失败") || l.contains("not found") {
+                    self?.emit(.step(AgentStep(kind: .result, title: "dsh 诊断", detail: l)))
+                }
+            }
+        }
+
+        try p.run()
+        proc = p
+    }
+
+    func stop() {
+        lock.lock()
+        let p = proc
+        proc = nil
+        lock.unlock()
+        if let p, p.isRunning { p.terminate() }
+        try? stdinFH?.close()
+        stdinFH = nil
+    }
+
+    var isRunning: Bool { proc?.isRunning ?? false }
+
+    // MARK: 发送
+
+    private func write(_ obj: [String: Any]) {
+        guard let fh = stdinFH,
+              let d = try? JSONSerialization.data(withJSONObject: obj),
+              var s = String(data: d, encoding: .utf8) else { return }
+        s += "\n"
+        try? fh.write(contentsOf: Data(s.utf8))
+    }
+
+    /// 发一个请求，等它的响应（按 id 配对）。回调在读循环线程上，不要直接碰 UI。
+    private func request(_ method: String, _ params: [String: Any],
+                         _ done: @escaping (String?, Int?, String?) -> Void) {
+        lock.lock()
+        let id = nextID
+        nextID += 1
+        pending[id] = done
+        lock.unlock()
+        write(["jsonrpc": "2.0", "id": id, "method": method, "params": params])
+    }
+
+    // MARK: 接收
+
+    private func consume(_ d: Data) {
+        lock.lock()
+        buffer.append(d)
+        var lines: [String] = []
+        while let nl = buffer.firstIndex(of: 0x0A) {
+            let head = buffer[buffer.startIndex..<nl]
+            buffer.removeSubrange(buffer.startIndex...nl)
+            if let s = String(data: head, encoding: .utf8) { lines.append(s) }
+        }
+        lock.unlock()
+
+        for line in lines {
+            switch DSHFrame.parse(line) {
+            case let .response(id, result, code, msg):
+                lock.lock()
+                let cb = pending.removeValue(forKey: id)
+                lock.unlock()
+                cb?(result, code, msg)
+            case let .notification(method):
+                handleNotification(method, line)
+            case .garbage:
+                continue
+            }
+        }
+    }
+
+    private func handleNotification(_ method: String, _ raw: String) {
+        guard let d = raw.data(using: .utf8),
+              let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+              let params = o["params"] as? [String: Any] else { return }
+
+        switch method {
+        case "session.event":
+            guard let ev = params["event"] as? [String: Any] else { return }
+            for step in DSHMapper.steps(from: ev) { emit(.step(step)) }
+        case "session.status":
+            let st = params["status"] as? String ?? "?"
+            emit(.status(st))
+            if st == "idle" { finishOnce(ok: true, message: "智能体已空闲") }
+        case "subagent.started", "subagent.finished":
+            // 与事件流里的 subagent.* 重复，这里只留事件那条，避免两行
+            break
+        default:
+            break
+        }
+    }
+
+    // MARK: 对外的一次任务
+
+    /// 跑一次任务。`onUpdate` 会在后台线程被调用，调用方自己跳主线程。
+    func run(task: String, sessionId: String, onUpdate: @escaping (DSHUpdate) -> Void) {
+        self.onUpdate = onUpdate
+
+        // 握手
+        request("initialize",
+                ["cwd": cwd, "provider": "deepseek-official", "model": currentModel]) {
+            result, code, msg in
+            if let code, code != 0 {
+                self.emit(.finished(ok: false, message: "握手失败（\(code)）：\(msg ?? "")"))
+                return
+            }
+            var version = "unknown"
+            if let r = result, let d = r.data(using: .utf8),
+               let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+               let info = o["serverInfo"] as? [String: Any] {
+                version = (info["version"] as? String) ?? "unknown"
+            }
+            self.emit(.ready(version: version))
+            self.request("session/prompt",
+                         ["sessionId": sessionId,
+                          "contentBlocks": [["type": "text", "text": task]]]) {
+                _, code, msg in
+                if let code, code != 0 {
+                    self.emit(.finished(ok: false, message: "提交任务失败（\(code)）：\(msg ?? "")"))
+                }
+            }
+        }
+    }
+
+    /// initialize 里要报的模型名。由 AppState 在构造后写入。
+    var currentModel = ""
+
+    private var onUpdate: ((DSHUpdate) -> Void)?
+
+    private func emit(_ u: DSHUpdate) {
+        onUpdate?(u)
+    }
+
+    private func finishOnce(ok: Bool, message: String) {
+        lock.lock()
+        if finishedOnce { lock.unlock(); return }
+        finishedOnce = true
+        lock.unlock()
+        emit(.finished(ok: ok, message: message))
+    }
+}

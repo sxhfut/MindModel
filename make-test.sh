@@ -29,6 +29,14 @@ swiftc -O -swift-version 5 \
 "$OUT/backendtests"
 
 echo
+echo "==> dsh 桥（Sources/DSHBridge.swift）"
+swiftc -O -swift-version 5 \
+  -target arm64-apple-macos14.0 \
+  Sources/Backends.swift Sources/Agent.swift Sources/DSHBridge.swift tools/DSHTests/main.swift \
+  -o "$OUT/dshtests"
+"$OUT/dshtests"
+
+echo
 echo "==> 重建跨后端基准工具"
 mkdir -p build/tools
 swiftc -O -swift-version 5 \
@@ -36,3 +44,11 @@ swiftc -O -swift-version 5 \
   Sources/Backends.swift tools/BackendBench/main.swift \
   -o build/tools/backendbench 2>/dev/null
 echo "    build/tools/backendbench"
+
+echo
+echo "==> 重建 dsh 跑批工具（验证 Swift 侧桥，不是验证协议）"
+swiftc -O -swift-version 5 \
+  -target arm64-apple-macos14.0 \
+  Sources/Backends.swift Sources/Agent.swift Sources/DSHBridge.swift tools/DSHRun/main.swift \
+  -o build/tools/dshrun 2>/dev/null
+echo "    build/tools/dshrun"
