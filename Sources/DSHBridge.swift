@@ -89,7 +89,12 @@ struct DSHLocation {
     }
 
     /// 探测本机可用的 dsh；返回 nil 表示没装。
-    static func discover(profile: String = "mindmodel-sdk") -> DSHLocation? {
+    ///
+    /// profile 的选择有个容易踩的坑：`sdk-minimal` 模板**刻意不叠 dsh-base**，
+    /// 它的补丁里只有 2 个工具（bash / pwsh）。而 `sdk` 模板是
+    /// 「dsh-base + dsh-sdk-app」，86 个插件、14 个工具、还带计划模式与子代理。
+    /// 所以优先 `mindmodel-agent`，退回 `mindmodel-sdk` 只为了不让旧环境直接坏掉。
+    static func discover(profile wanted: String? = nil) -> DSHLocation? {
         let fm = FileManager.default
         let node = nodeCandidates().first { fm.isExecutableFile(atPath: $0) }
         let bin = binCandidates().first { fm.fileExists(atPath: $0) }
@@ -103,7 +108,44 @@ struct DSHLocation {
            let v = o["version"] as? String {
             version = v
         }
-        return DSHLocation(node: node, binJS: bin, version: version, profile: profile)
+
+        let candidates = [wanted,
+                          ProcessInfo.processInfo.environment["DSH_PROFILE"],
+                          "mindmodel-agent",
+                          "mindmodel-sdk"].compactMap { $0 }
+        let chosen = candidates.first { profileExists($0) } ?? candidates.first ?? "mindmodel-agent"
+        return DSHLocation(node: node, binJS: bin, version: version, profile: chosen)
+    }
+
+    static func profilesRoot() -> String {
+        NSHomeDirectory() + "/.dsh/profiles"
+    }
+
+    static func profileExists(_ name: String) -> Bool {
+        FileManager.default.fileExists(atPath: profilesRoot() + "/" + name + "/package.json")
+    }
+
+    /// 用 `sdk` 模板自建 profile（dsh-base + dsh-sdk-app）。
+    ///
+    /// 为什么应用要自己建：否则用户必须先手敲一条 npx 命令才能用智能体，
+    /// 而且很容易敲成 `sdk-minimal`——那样工具只有 2 个，表现为"什么都不会干"。
+    /// 一次性代价约十几秒，返回 nil 表示成功。
+    static func ensureProfile(_ name: String, at loc: DSHLocation) -> String? {
+        if profileExists(name) { return nil }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: loc.node)
+        p.arguments = [loc.binJS, "--profile", name,
+                       "--from-default-profile", "sdk", "--dump-config"]
+        let out = Pipe(), err = Pipe()
+        p.standardOutput = out
+        p.standardError = err
+        do { try p.run() } catch { return "无法执行 node：\(error.localizedDescription)" }
+        p.waitUntilExit()
+        if p.terminationStatus != 0 {
+            let e = String(data: err.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            return "建 profile 失败（\(p.terminationStatus)）：\(e.prefix(300))"
+        }
+        return profileExists(name) ? nil : "建 profile 后仍未找到 package.json"
     }
 }
 
@@ -147,6 +189,22 @@ enum DSHFrame: Equatable {
 
 // MARK: - 事件 → 界面步骤（纯函数，可单测）
 
+/// 一条待办。dsh 的 `todo_write` 是**整表替换**（没有增量更新），
+/// 所以每次拿到 events 里的 `todo/write` 就整体覆盖界面上的那一栏。
+struct DSHTodo: Identifiable, Equatable {
+    var id: String { content }
+    var content: String
+    var status: String   // pending / in_progress / completed
+
+    var label: String {
+        switch status {
+        case "completed": return "已完成"
+        case "in_progress": return "进行中"
+        default: return "待开始"
+        }
+    }
+}
+
 /// 把 dsh 的 session.event 翻译成界面上那一行。返回 nil = 不渲染（噪音事件）。
 ///
 /// 事件信封实测形状：
@@ -161,9 +219,20 @@ enum DSHFrame: Equatable {
 enum DSHMapper {
 
     /// 一个 assistant/message 可能同时含文字与多个工具调用，所以返回数组。
-    static func steps(from event: [String: Any]) -> [AgentStep] {
+    /// `session` 用于把子代理的步骤归到它自己名下（事件流是一条共用通道）。
+    static func steps(from event: [String: Any], session: String = "") -> [AgentStep] {
         guard let type = event["type"] as? String,
               let data = event["data"] as? [String: Any] else { return [] }
+        let rows = rawSteps(type: type, data: data)
+        guard !session.isEmpty else { return rows }
+        return rows.map { s in
+            var c = s
+            c.session = session
+            return c
+        }
+    }
+
+    private static func rawSteps(type: String, data: [String: Any]) -> [AgentStep] {
 
         switch type {
         case "turn/start":
@@ -218,10 +287,59 @@ enum DSHMapper {
             let st = data["status"] as? String ?? "?"
             return [AgentStep(kind: .result, title: "子代理结束", detail: "状态：\(st)")]
 
+        case "compaction/start":
+            return [AgentStep(kind: .thought, title: "压缩上下文",
+                              detail: "会话变长，dsh 开始把前半段摘要掉。长任务里这一行出现是正常的。")]
+
+        case "compaction/summary":
+            let n = data["shadowedTokenCount"] as? Int ?? 0
+            let model = (data["model"] as? String) ?? ""
+            return [AgentStep(kind: .result, title: "压缩完成",
+                              detail: "摘要掉约 \(n) tokens" + (model.isEmpty ? "" : "（由 \(model) 生成摘要）"))]
+
+        case "approval/asked":
+            // 这一行是「诚实告知」而不是功能：SDK 协议只有服务端→客户端的单向通知，
+            // 没有让客户端回话的通道，所以这里只能显示，不能替用户点同意。
+            let tool = data["toolName"] as? String ?? "?"
+            let why = data["reason"] as? String ?? ""
+            return [AgentStep(kind: .result, title: "需要批准 · \(tool)",
+                              detail: (why.isEmpty ? "dsh 在等一个批准。" : why)
+                                  + "\n（当前 SDK 通道无法回话，请在 dsh 侧配置权限预设，或改用完整 Web 界面）")]
+
+        case "goal/change":
+            let g = data["goal"] as? String ?? ""
+            return g.isEmpty ? [] : [AgentStep(kind: .thought, title: "目标", detail: clip(g, 500))]
+
+        case "command/run":
+            let n = data["name"] as? String ?? "?"
+            let a = data["args"] as? String ?? ""
+            return [AgentStep(kind: .tool, title: "命令 /\(n)", detail: a.isEmpty ? "（无参数）" : a)]
+
         default:
             // turn/end、step/start、step/end、request/header、request/context、
             // session/title、agent/inbox/spliced 等一律不渲染，否则一屏全是噪音
             return []
+        }
+    }
+
+    /// `plan/mode`：计划模式开关。返回 nil = 这条事件不是计划模式。
+    static func planActive(from event: [String: Any]) -> Bool? {
+        guard (event["type"] as? String) == "plan/mode",
+              let data = event["data"] as? [String: Any] else { return nil }
+        return data["active"] as? Bool
+    }
+
+    /// `todo/write`：整表替换的待办清单。返回 nil = 这条事件不是待办写入。
+    ///
+    /// 注意区分「没有待办」和「这条事件与待办无关」：前者要给空数组，
+    /// 后者要给 nil，否则每收到一条无关事件就会把界面上的清单清空。
+    static func todos(from event: [String: Any]) -> [DSHTodo]? {
+        guard (event["type"] as? String) == "todo/write",
+              let data = event["data"] as? [String: Any] else { return nil }
+        guard let raw = data["todos"] as? [[String: Any]] else { return [] }
+        return raw.compactMap { o in
+            guard let c = o["content"] as? String, !c.isEmpty else { return nil }
+            return DSHTodo(content: c, status: (o["status"] as? String) ?? "pending")
         }
     }
 
@@ -247,6 +365,9 @@ enum DSHMapper {
 enum DSHUpdate {
     case ready(version: String)      // 握手成功
     case step(AgentStep)             // 一行可见进展
+    case plan(Bool)                  // 计划模式开关（plan/mode）
+    case todos([DSHTodo])            // 待办清单整表替换（todo/write）
+    case child(id: String, status: String)  // 子代理 started / finished
     case status(String)              // running / idle
     case finished(ok: Bool, message: String)  // 收尾
 }
@@ -446,14 +567,20 @@ final class DSHClient {
         switch method {
         case "session.event":
             guard let ev = params["event"] as? [String: Any] else { return }
-            for step in DSHMapper.steps(from: ev) { emit(.step(step)) }
+            let sid = params["sessionId"] as? String ?? ""
+            // 三路并出：计划状态、待办清单、可见步骤。前两者是「面板状态」，
+            // 不该混进步骤流里——否则清单更新会在对话里刷出一堆行。
+            if let p = DSHMapper.planActive(from: ev) { emit(.plan(p)) }
+            if let t = DSHMapper.todos(from: ev) { emit(.todos(t)) }
+            for step in DSHMapper.steps(from: ev, session: sid) { emit(.step(step)) }
+        case "subagent.started":
+            emit(.child(id: params["childSessionId"] as? String ?? "?", status: "started"))
+        case "subagent.finished":
+            emit(.child(id: params["childSessionId"] as? String ?? "?", status: "finished"))
         case "session.status":
             let st = params["status"] as? String ?? "?"
             emit(.status(st))
             if st == "idle" { finishOnce(ok: true, message: "智能体已空闲") }
-        case "subagent.started", "subagent.finished":
-            // 与事件流里的 subagent.* 重复，这里只留事件那条，避免两行
-            break
         default:
             break
         }

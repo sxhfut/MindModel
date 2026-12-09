@@ -347,6 +347,14 @@ final class AppState: ObservableObject {
     @Published var dshAvailable: DSHLocation?
     /// dsh 会话状态（running / idle），只用于界面显示
     @Published var dshStatus = ""
+    /// dsh 是否处于计划模式（来自 `plan/mode` 事件）
+    @Published var dshPlanActive = false
+    /// dsh 的待办清单（`todo/write` 是整表替换，这里直接覆盖）
+    @Published var dshTodos: [DSHTodo] = []
+    /// 子代理：子会话 id → 状态（started / finished）。按出现顺序排，不排序。
+    @Published var dshChildren: [(id: String, status: String)] = []
+    /// 本轮主会话 id。事件流里混着子代理会话的事件，靠它区分谁是主、谁是子。
+    @Published var dshMainSession = ""
     private var dshClient: DSHClient?
 
     /// 当前选中的推理后端端点（不是 LLMBackend 包装，要拿到 apiKey 与 kind）
@@ -388,6 +396,37 @@ final class AppState: ObservableObject {
         // dsh 探测是同步的文件系统扫描（几毫秒），放 init 里可以接受：
         // 界面要靠它决定「DeepSeek Harness」这个选项是否可选。
         probeDSH()
+        // 布局自检：MM_DEMO_DSH=1 塞一组假数据，只用于截图核对面板排版，
+        // 不参与真实运行（真实数据全部来自事件流）。
+        if ProcessInfo.processInfo.environment["MM_DEMO_DSH"] != nil { seedDSHDemo() }
+    }
+
+    /// 仅用于视觉核对的面板假数据。真实运行时一个字段都不会走到这里。
+    private func seedDSHDemo() {
+        agentEngine = .dsh
+        dshPlanActive = true
+        dshMainSession = "mm-demo-main"
+        dshStatus = "running"
+        dshTodos = [
+            DSHTodo(content: "读 data.txt 并确认编码", status: "completed"),
+            DSHTodo(content: "统计行数与非空行占比", status: "in_progress"),
+            DSHTodo(content: "把结论写进 report.md", status: "pending"),
+        ]
+        dshChildren = [(id: "child-3f9a2c71", status: "started"),
+                       (id: "child-8b1d4e02", status: "finished")]
+        agentSteps = [
+            AgentStep(kind: .thought, title: "第 1 轮",
+                      detail: "提交任务，模型开始规划。", session: "mm-demo-main"),
+            AgentStep(kind: .tool, title: "调用 read",
+                      detail: "{\n  \"file_path\" : \"data.txt\",\n  \"limit\" : 1\n}",
+                      session: "mm-demo-main"),
+            AgentStep(kind: .result, title: "工具结果",
+                      detail: "1: alpha line", session: "mm-demo-main"),
+            AgentStep(kind: .tool, title: "调用 subagent",
+                      detail: "{\n  \"task\" : \"统计非空行占比\"\n}", session: "mm-demo-main"),
+            AgentStep(kind: .answer, title: "答复",
+                      detail: "第一行是 alpha line。", session: "child-3f9a2c71"),
+        ]
     }
 
     /// 探测本机是否装了 dsh。没装就把引擎退回内置，避免用户选了跑不起来。
@@ -2634,6 +2673,9 @@ final class AppState: ObservableObject {
         agentBusy = true
         agentError = nil
         agentSteps = []
+        dshPlanActive = false
+        dshTodos = []
+        dshChildren = []
         dshStatus = "启动中"
         let client = DSHClient(location: loc, cwd: cwd, patchPath: patch,
                                env: DSHClient.environment(for: ep))
@@ -2656,6 +2698,7 @@ final class AppState: ObservableObject {
         // sessionId 必须唯一。dsh 的会话是持久化的，复用同一个 id 会报
         // `session "x" already exists` —— 那是「续聊」的入口，不是普通对话。
         let sessionId = "mm-" + UUID().uuidString.lowercased()
+        dshMainSession = sessionId
 
         client.run(task: task, sessionId: sessionId) { [weak self] u in
             DispatchQueue.main.async {
@@ -2668,6 +2711,16 @@ final class AppState: ObservableObject {
                         detail: "deepseek-harness-sdk-runtime \(v)"))
                 case .step(let s):
                     self.agentSteps.append(s)
+                case .plan(let active):
+                    self.dshPlanActive = active
+                case .todos(let list):
+                    self.dshTodos = list
+                case .child(let id, let status):
+                    if let i = self.dshChildren.firstIndex(where: { $0.id == id }) {
+                        self.dshChildren[i].status = status
+                    } else {
+                        self.dshChildren.append((id: id, status: status))
+                    }
                 case .status(let st):
                     self.dshStatus = st
                 case .finished(let ok, let msg):

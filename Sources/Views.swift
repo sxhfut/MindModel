@@ -3387,6 +3387,9 @@ struct AgentView: View {
                 }
             }
 
+            // 任务状态（仅 dsh 引擎有数据时出现）
+            if s.agentEngine == .dsh { DSHPanel() }
+
             // 步骤记录
             if s.agentSteps.isEmpty {
                 Card {
@@ -3403,7 +3406,7 @@ struct AgentView: View {
                 SectionHead(title: "运行过程",
                             sub: "模型想什么、调了什么工具、工具回了什么，全在这里")
                 ForEach(s.agentSteps) { step in
-                    AgentStepRow(step: step)
+                    AgentStepRow(step: step, isSubagent: step.isFromChild(of: s.dshMainSession))
                 }
             }
         }
@@ -3444,8 +3447,92 @@ struct AgentView: View {
     }
 }
 
+/// dsh 的任务状态面板：计划模式、待办清单、子代理。
+///
+/// 这三块都能直接从事件流推出来（`plan/mode`、`todo/write`、`subagent.*`），
+/// 不需要额外请求。刻意不放进步骤流里——清单每次整表替换，混进对话会刷屏。
+struct DSHPanel: View {
+    @EnvironmentObject var s: AppState
+
+    private var hasContent: Bool {
+        s.dshPlanActive || !s.dshTodos.isEmpty || !s.dshChildren.isEmpty
+    }
+
+    var body: some View {
+        if hasContent {
+            Card {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) {
+                        SectionHead(title: "任务状态",
+                                    sub: "计划模式、待办、子代理，全部来自 dsh 的事件流")
+                        Spacer()
+                        if s.dshPlanActive { Badge(text: "计划模式", color: T.accent) }
+                    }
+
+                    if !s.dshTodos.isEmpty {
+                        let done = s.dshTodos.filter { $0.status == "completed" }.count
+                        Text("待办 \(done) / \(s.dshTodos.count)")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(done == s.dshTodos.count ? T.good : .secondary)
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(s.dshTodos) { t in
+                                HStack(alignment: .top, spacing: 7) {
+                                    Image(systemName: todoIcon(t.status))
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(todoTint(t.status))
+                                        .frame(width: 14)
+                                    Text(t.content)
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(t.status == "completed" ? .secondary : .primary)
+                                        .strikethrough(t.status == "completed", color: .secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    Spacer(minLength: 0)
+                                }
+                            }
+                        }
+                    }
+
+                    if !s.dshChildren.isEmpty {
+                        HStack(spacing: 6) {
+                            Text("子代理").font(.system(size: 12)).foregroundStyle(.secondary)
+                            ForEach(s.dshChildren, id: \.id) { c in
+                                Badge(text: "\(short(c.id)) · \(c.status == "finished" ? "完成" : "运行")",
+                                      color: c.status == "finished" ? T.good : T.accent)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    private func short(_ id: String) -> String {
+        id.count > 8 ? String(id.prefix(8)) : id
+    }
+
+    private func todoIcon(_ status: String) -> String {
+        switch status {
+        case "completed": return "checkmark.circle.fill"
+        case "in_progress": return "circle.lefthalf.filled"
+        default: return "circle"
+        }
+    }
+
+    private func todoTint(_ status: String) -> Color {
+        switch status {
+        case "completed": return T.good
+        case "in_progress": return T.accent
+        default: return .secondary
+        }
+    }
+}
+
 struct AgentStepRow: View {
     let step: AgentStep
+    /// 该步骤来自子代理的会话（session 与主会话不同）
+    var isSubagent: Bool = false
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
@@ -3458,6 +3545,7 @@ struct AgentStepRow: View {
                 HStack(spacing: 6) {
                     Text(step.title).font(.system(size: 12, weight: .semibold))
                     Badge(text: kindLabel, color: tint)
+                    if isSubagent { Badge(text: "子代理", color: T.accent) }
                 }
                 Text(step.detail)
                     .font(.system(size: step.kind == .tool || step.kind == .result ? 10.5 : 12))

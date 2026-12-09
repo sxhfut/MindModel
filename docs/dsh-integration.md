@@ -20,10 +20,17 @@ Swift 侧桥有 66 项回归测试兜住。
    工具选择上会走偏（见 §五）。装 dsh 提升的是**运行时能力上限**（计划模式、子代理、
    持久 shell、技能、上下文压缩、可恢复会话），不是模型智商。
 
+   但有一个前提必须先做对：**profile 要用 `sdk` 模板**。第一版用的是 `sdk-minimal`，
+   那个模板刻意不叠 `dsh-base`，模型手里只有 bash ——「不管让它干什么都去调 bash」，
+   看上去像模型笨，其实是工具只有那一个。换成 `sdk` 模板后工具从 2 个变 14 个，
+   同一个任务从失败变成答对（§2.4）。
+
 ## 二、实测证据
 
-环境：M5 Max / 128 GB，oMLX 监听 `127.0.0.1:8099`，dsh `0.1.5-rc.2`，
-profile `mindmodel-sdk`（由 `sdk-minimal` 模板创建），模型 `qwen3-30b-a3b`。
+环境：M5 Max / 128 GB，oMLX 监听 `127.0.0.1:8099`，dsh `0.1.5-rc.2`，模型 `qwen3-30b-a3b`。
+
+下面的 §2.1–2.3 是第一轮（`sdk-minimal` 模板）的记录，保留原样以便对照；
+§2.4 之后是换成 `sdk` 模板后的结果。
 
 ### 2.1 握手与事件流
 
@@ -77,7 +84,40 @@ compression mode
 `~/Library/Application Support/MindModel/dsh-sessions`，不碰用户既有会话库。
 这也是为什么覆盖层里必须有第二条 patch。
 
+### 2.4 换模板后：工具面从 2 个扩到 14 个
+`sdk-minimal` 模板**刻意不叠 `dsh-base`**（它的补丁开头就写着
+"this insert is the complete Cordis tree"），所以模型手里只有 bash 与 pwsh。
+换成 `sdk` 模板后，组合是 **`dsh-base` + `dsh-sdk-app`**（后者补丁注释也写明
+"the SDK application over dsh-base"）：
+
+| profile | 模板 | 插件 | 工具 | 同一任务的模型行为 | 结果 |
+|---|---|---|---|---|---|
+| `mindmodel-sdk` | sdk-minimal | 27 | 2 | 只能调 `bash` → `spawnSync /bin/ps EPERM` | 失败 |
+| `mindmodel-agent` | sdk | 86 | 14 | 自己选了 `read`，带 `limit: 1` | 答出 `alpha line`，19.4 s |
+
+14 个工具：`fs`、`str-replace-editor`、`fs-search`、`web`、`skill`、`subagent`、
+`subagent-control`、`todo`、`goal`、`workflow`、`ralph`、`jobs`、`bash`、`pwsh`。
+能力插件同时补齐：`plan-mode`、`compaction-basic`、`compaction-tool-result-pruner`、
+`permission-presets`、`user-questions`、`user-approval`、`skill-filesystem`、
+`subagent-fork/spawn-in-process`、`workflow-worker-thread`。
+
+第二个真实任务（读文件 → 数非空行 → 写 `result.md`，并要求先列待办）：
+
+```
+[待办] 3/3
+       已完成 · 读取 data.txt 文件内容
+       已完成 · 统计 data.txt 中非空行的数量
+       已完成 · 将统计出的非空行数写入 result.md
+[答复] 已完成三步操作…
+耗时 39.9s
+```
+
+落盘核对：`result.md` 内容为 `Non-empty line count: 3`，输入 4 行含 1 个空行，
+非空行数确实是 3。**这是本地 30B 模型第一次把一件三步的文件任务做对。**
+
 ## 三、架构
+
+下图就是现在真实跑的链路：profile 是 `mindmodel-agent`（`sdk` 模板）。
 
 ```
 MindModel.app (SwiftUI)
@@ -85,14 +125,14 @@ MindModel.app (SwiftUI)
    ├── 内置引擎 ── Agent.swift：Ollama/OpenAI function calling + 6 个工具，最多 12 步
    │
    └── dsh 引擎 ── DSHBridge.swift
-            │  spawn: <node> <dsh>/lib/bin.js --profile mindmodel-sdk --patch dsh.patch.yml
+            │  spawn: <node> <dsh>/lib/bin.js --profile mindmodel-agent --patch dsh.patch.yml
             │  env:   DEEPSEEK_BASE_URL / DEEPSEEK_API_KEY / DSH_CONTEXT_WINDOW
             │  cwd:   工作目录
             ▼
         newline-delimited JSON-RPC 2.0 over stdin/stdout
             ▼
         dsh (Node) ── dsh-llm-deepseek ──► 本地 OpenAI 兼容端点（oMLX / Ollama）
-                   └─ 计划模式 · 子代理 · 持久 bash · 技能 · 上下文压缩 · 会话持久化
+                   └─ 计划模式 · 子代理 · 持久 shell · 技能 · 上下文压缩 · 会话持久化
 ```
 
 ### 3.1 协议面（完整，无省略）
@@ -125,17 +165,63 @@ MindModel.app (SwiftUI)
 `tools/DSHTests` 里三条都有对应断言，夹具是**真实抓下来的帧**
 （`fixtures/session-frames.jsonl`），不是手写假数据。
 
+### 3.3 界面上的「任务状态」面板从哪来
+
+三块面板都不需要额外请求，全部来自同一条 `session.event` 流：
+
+| 面板 | 事件类型 | 载荷 | 处理方式 |
+|---|---|---|---|
+| 计划模式 | `plan/mode` | `{ active: Bool }` | 直接映射成徽章 |
+| 待办清单 | `todo/write` | `{ todos: [{content,status}] }` | **整表替换**，没有增量 |
+| 子代理 | `subagent.started` / `subagent.finished` | `parentSessionId` / `childSessionId` | 只改状态，不删条目 |
+
+两个容易做错的地方：
+
+1. **`todo/write` 是整表替换**。dsh 的工具描述里写得很明确：每次都要发完整清单，
+   没有局部更新。所以拿到就覆盖，不要尝试合并。
+2. **「空清单」和「不是待办事件」必须分开**。前者要给空数组（清空面板），
+   后者要给 `nil`（不动面板）。混成一个会让每收到一条无关事件就把清单抹掉。
+
+子代理的归属靠 `sessionId`：所有会话的事件走同一条通道，主会话是
+`mm-<uuid>`，子代理是 dsh 自己分配的 id。界面上靠 `AgentStep.session`
+与 `dshMainSession` 比较，给子代理的行加「子代理」徽章。
+
+另外三类事件也接了，因为它们在长任务里真的会让人困惑，不显示就成了「黑箱」：
+
+- `compaction/start` / `compaction/summary`：上下文压缩。
+  没有这一行，长任务里模型「突然忘了前面说过什么」会显得毫无理由。
+- `approval/asked`：**只能显示，不能回应**（原因见下）。
+- `command/run`：斜杠命令，按工具行渲染。
+
+### 3.4 一处结构性缺口：审批无法回应
+
+SDK 协议只有服务端→客户端的四个通知，**没有客户端回话的通道**。
+而 `approval/asked` 只是「通知你它在等」，真正做决定需要客户端回一个应答。
+
+所以现状是：审批事件能显示成一行「需要批准 · bash」，但用户点了也没地方传回去。
+可行的应对只有三种：
+
+1. 用 `permission-presets` 预先设定策略（SDK profile 默认是 `danger-full-access`）；
+2. 换 web profile 的 Remote API（BFF，规模大一个量级）；
+3. 换 `acp` profile（ACP 有真正的 permission 请求/应答，客户端实现量约 SDK 三倍）。
+
+这一条不是「界面没画」，是协议层没有那条线。要在这条通道上做交互式审批，
+做不出来。
+
 ## 四、怎么用
 
 ### 4.1 前提
 
 - Node（本机 `/opt/homebrew/bin/node`，v26.8.2；GUI 的 PATH 只有 `/usr/bin`，所以必须显式探测）
 - dsh：`npx @deepseek-ai/dsh --version` 之后 npx 缓存里就有了
-- 一次性建 profile：
+- 一次性建 profile（**用 `sdk` 模板，不要用 `sdk-minimal`**）：
   ```bash
-  npx @deepseek-ai/dsh --profile mindmodel-sdk \
-      --from-default-profile sdk-minimal --dump-config
+  npx @deepseek-ai/dsh --profile mindmodel-agent \
+      --from-default-profile sdk --dump-config
   ```
+  这一步应用会自己代劳：首次启用 dsh 引擎时若 profile 不存在，会自动建。
+  `sdk` 模板 = `dsh-base` + `dsh-sdk-app`，86 个插件、14 个工具。
+  `sdk-minimal` 刻意不叠 `dsh-base`，只有 2 个工具，选错就是"什么都不会干"。
 
 ### 4.2 在应用里
 
@@ -161,19 +247,23 @@ DSH_CWD=/tmp/某目录 build/tools/dshrun "读 data.txt 第一行，只回答内
 
 1. **本地小模型的工具遵循不稳。** 一次要求"在文件末尾追加一行"的任务里，
    30B MoE 直接把文件**覆盖**了，然后如实报告了覆盖后的行数。工具链路是通的，
-   但"做对了没有"取决于模型。要稳定干活，接云端强模型或换更大的本地模型。
-2. **`sdk-minimal` 里是 `danger-full-access` + `workspaceRoot=cwd`。**
-   dsh 自己的权限确认 UI 在 web profile 才有，SDK profile 下没有交互式确认。
-   所以界面上明确写了「dsh 自己管权限与沙箱」，不再叠加一层应用内的弹窗
-   （外面拦了，dsh 内部也看不见确认框，只会互相打架）。
+   但"做对了没有"取决于模型。换 `sdk` 模板后这类走偏明显减少（模型手里有专用
+   `fs` 工具，不必绕 bash），但没有消失。
+2. **审批只能显示、不能回应**（见 §3.4）。`sdk` 模板默认是
+   `danger-full-access` + `workspaceRoot=cwd`，也就是**不拦**。
+   界面上明确写了这一点，不叠加一层应用内弹窗——外面拦了，dsh 内部也看不见确认框。
 3. **`0.1.5-rc.2` 是开发者预览**，官方 README 明说会有破坏兼容的变更。
    协议三个方法本身很稳，但升级时要重跑 `tools/DSHTests`。
+   `sdk` 模板的插件组合也会随之变化，换版本后务必重新 `--dump-config` 数一遍工具。
 4. **握手看门狗 45 s。** node 版本不对、插件缺失时子进程会静默退出，
    不设兜底界面会永远停在「启动中」。
 5. **目前一次任务一个子进程。** 跨任务复用同一进程 + 同一 `sessionId` 才能"续聊"，
    但要在界面上做会话管理（列表、恢复、改名）才谈得上好用，现在只做了一次性任务。
 6. **bash 工具在受沙箱约束的 shell 里不可用**（`spawnSync /bin/ps EPERM`），
    文件读写不受影响。这是验证环境的限制，不是产品状态。
+7. **profile 是应用自建的。** 第一次启用 dsh 引擎时，如果 `~/.dsh/profiles/mindmodel-agent`
+   不存在，应用会用 `sdk` 模板现场建一个（十几秒）。不要手工改成 `sdk-minimal`——
+   那样工具会从 14 个掉到 2 个，表现为"什么都不会干"。
 
 ## 六、两套引擎怎么选
 

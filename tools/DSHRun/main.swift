@@ -87,6 +87,14 @@ client.run(task: task, sessionId: "cli-" + UUID().uuidString.lowercased()) { u i
         }
     case .status(let st):
         print("[状态] \(st)")
+    case .plan(let active):
+        print("[计划] \(active ? "进入计划模式" : "退出计划模式")")
+    case .todos(let list):
+        let done = list.filter { $0.status == "completed" }.count
+        print("[待办] \(done)/\(list.count)")
+        for t in list { print("       \(t.label) · \(t.content)") }
+    case .child(let id, let status):
+        print("[子代理] \(String(id.prefix(8))) → \(status)")
     case .finished(let ok, let msg):
         print("---")
         print(ok ? "结束：\(msg)" : "失败：\(msg)")

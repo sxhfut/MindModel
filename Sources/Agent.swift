@@ -26,6 +26,16 @@ struct AgentStep: Identifiable {
     var kind: Kind
     var title: String   // 工具名或"思考/答复"
     var detail: String  // 正文或工具输出
+    /// 这一步属于哪个会话。dsh 的子代理是独立会话，事件流共用一条通道，
+    /// 靠这个字段把子代理的步骤归到它自己名下；内置引擎不使用（恒为 nil）。
+    var session: String? = nil
+
+    /// 是否来自子代理会话。主会话 id 为空时一律判否，
+    /// 免得在还没拿到主 id 的瞬间把所有行都标成「子代理」。
+    func isFromChild(of main: String) -> Bool {
+        guard let s = session, !s.isEmpty, !main.isEmpty else { return false }
+        return s != main
+    }
 }
 
 /// 内置工具清单。每个工具声明 name / 描述 / 参数 schema（OpenAI function 格式）。

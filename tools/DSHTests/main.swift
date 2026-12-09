@@ -213,6 +213,67 @@ do {
     }
 }
 
+print("\n== 面板数据：计划 / 待办 / 子代理 ==")
+do {
+    eq(DSHMapper.planActive(from: ["type": "plan/mode", "data": ["active": true]]), true,
+       "plan/mode active=true")
+    eq(DSHMapper.planActive(from: ["type": "plan/mode", "data": ["active": false]]), false,
+       "plan/mode active=false")
+    eq(DSHMapper.planActive(from: ["type": "turn/start", "data": ["turn": 1]]), nil,
+       "非 plan/mode 事件返回 nil（不是 false）")
+
+    let tw: [String: Any] = ["type": "todo/write", "data": ["todos": [
+        ["content": "读 data.txt", "status": "completed"],
+        ["content": "统计行数", "status": "in_progress"],
+        ["content": "写结论", "status": "pending"],
+    ]]]
+    let ts = DSHMapper.todos(from: tw) ?? []
+    eq(ts.count, 3, "todo/write 解出三条")
+    eq(ts.first?.status, "completed", "状态保留")
+    eq(ts.first?.label, "已完成", "状态中文标签")
+    eq(ts.last?.label, "待开始", "pending 标签")
+
+    let empty: [String: Any] = ["type": "todo/write", "data": ["todos": []]]
+    eq((DSHMapper.todos(from: empty) ?? []).count, 0, "空清单给空数组（清空面板）")
+    eq(DSHMapper.todos(from: ["type": "turn/start", "data": [:]]), nil,
+       "非 todo 事件返回 nil（不能误清面板）")
+
+    let bad: [String: Any] = ["type": "todo/write", "data": ["todos": [
+        ["status": "pending"], ["content": "ok", "status": "pending"],
+    ]]]
+    eq((DSHMapper.todos(from: bad) ?? []).count, 1, "缺 content 的条目被跳过而不是崩")
+
+    // 会话归属：子代理的步骤要靠 session 区分
+    let am: [String: Any] = ["type": "assistant/message", "data": ["message": ["content": [
+        ["type": "text", "text": "子代理的结论"]
+    ]]]]
+    eq(DSHMapper.steps(from: am, session: "child-1").first?.session, "child-1", "步骤带上会话 id")
+    eq(DSHMapper.steps(from: am).first?.session, nil, "不传会话时 session 为 nil")
+
+    var main = AgentStep(kind: .answer, title: "a", detail: "d"); main.session = "s-main"
+    var child = AgentStep(kind: .answer, title: "b", detail: "d"); child.session = "s-child"
+    ok(!main.isFromChild(of: "s-main"), "主会话步骤不标子代理")
+    ok(child.isFromChild(of: "s-main"), "子会话步骤标子代理")
+    ok(!child.isFromChild(of: ""), "主 id 未知时不误标")
+
+    // 压缩：长任务里会真的出现，要能看见
+    let comp: [String: Any] = ["type": "compaction/summary",
+                              "data": ["shadowedTokenCount": 18432, "model": "qwen3-30b-a3b"]]
+    let cs = DSHMapper.steps(from: comp)
+    eq(cs.first?.kind, .result, "压缩摘要是一行结果")
+    contains(cs.first?.detail ?? "", "18432", "压缩条数写进明细")
+
+    // 审批：能显示，但要如实说明当前通道回不了话
+    let appr: [String: Any] = ["type": "approval/asked",
+                               "data": ["toolName": "bash", "reason": "要写文件"]]
+    let as1 = DSHMapper.steps(from: appr)
+    contains(as1.first?.title ?? "", "bash", "审批行带上工具名")
+    contains(as1.first?.detail ?? "", "无法回话", "审批行必须注明当前通道不能回应")
+
+    let cmd: [String: Any] = ["type": "command/run", "data": ["name": "compact", "args": "--now"]]
+    eq(DSHMapper.steps(from: cmd).first?.kind, .tool, "斜杠命令按工具行渲染")
+}
+
 print("\n== 引擎枚举 ==")
 do {
     eq(AgentEngine.allCases.count, 2, "两套引擎")

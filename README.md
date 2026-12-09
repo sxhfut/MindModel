@@ -200,13 +200,29 @@ OpenAI 兼容端点；对话页标题栏也有一个快捷切换。
 |---|---|---|
 | 实现 | `Sources/Agent.swift`，App 内直接跑 | `Sources/DSHBridge.swift`，外部 dsh 子进程 |
 | 依赖 | 无 | Node + `@deepseek-ai/dsh` |
-| 工具 | 6 个（读/写/列/搜/联网/命令） | fs、bash、grep/glob、web、技能、子代理、工作流 |
+| 工具 | 6 个（读/写/列/搜/联网/命令） | 14 个（fs/edit/grep/web/skill/subagent/todo/goal/workflow/jobs/bash…） |
 | 步数 | 上限 12 | dsh 自己的循环（带中途压缩） |
-| 权限 | 写/命令前弹窗确认 | dsh 沙箱策略（SDK profile 无交互确认） |
+| 权限 | 写/命令前弹窗确认 | dsh 沙箱策略（可显示审批、但不能回应） |
 | 会话 | 单轮 | 持久化，可续聊 |
 | 适合 | 小任务、要逐步确认、不想装 Node | 长任务、多工具组合、要可审计轨迹 |
 
 **默认仍是内置。** 没装 dsh 时界面上不会出现第二个选项。
+
+dsh 引擎启用时，界面上多一块「任务状态」面板，全部数据来自 `session.event` 流，
+不需要额外请求：
+
+| 面板 | 事件 | 说明 |
+|---|---|---|
+| 计划模式徽章 | `plan/mode` | `{ active }` |
+| 待办清单 | `todo/write` | **整表替换**，无增量更新 |
+| 子代理 | `subagent.started` / `finished` | 步骤按 `sessionId` 归到子会话，标「子代理」 |
+
+长任务里还会显示上下文压缩（`compaction/*`）与斜杠命令（`command/run`）。
+审批（`approval/asked`）能显示但**无法回应**——SDK 协议只有单向通知。
+
+一个容易踩的坑：profile 必须用 **`sdk` 模板**（`dsh-base` + `dsh-sdk-app`，86 插件 / 14 工具）。
+用 `sdk-minimal` 模板只有 2 个工具（bash / pwsh），表现为"不管让它干什么都去调 bash"。
+应用首次启用会自动建 `mindmodel-agent` profile。
 
 dsh 是 Node 运行时，所以桥的是**协议**不是实现：stdin/stdout 上的
 newline-delimited JSON-RPC 2.0，整个协议只有三个请求（`initialize` /
@@ -217,8 +233,8 @@ newline-delimited JSON-RPC 2.0，整个协议只有三个请求（`initialize` /
 形状是 OpenAI chat/completions，所以 Ollama 与 oMLX 都能接，跟着「推理后端」开关走：
 
 ```bash
-# 一次性建 profile
-npx @deepseek-ai/dsh --profile mindmodel-sdk --from-default-profile sdk-minimal --dump-config
+# 一次性建 profile（应用也会自动代劳）
+npx @deepseek-ai/dsh --profile mindmodel-agent --from-default-profile sdk --dump-config
 
 # 验证协议本身（JS 探针）
 DEEPSEEK_BASE_URL=http://127.0.0.1:8099/v1 DEEPSEEK_API_KEY=<key> \
