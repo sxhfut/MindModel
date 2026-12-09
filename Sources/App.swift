@@ -358,6 +358,17 @@ final class AppState: ObservableObject {
     @Published var dshChildren: [(id: String, status: String)] = []
     /// 本轮主会话 id。事件流里混着子代理会话的事件，靠它区分谁是主、谁是子。
     @Published var dshMainSession = ""
+    /// 过程显示密度。默认精简：工具参数与输出各占一行，不再铺开整段 JSON。
+    @Published var agentCompact = true {
+        didSet { UserDefaults.standard.set(agentCompact, forKey: "mm.agentCompact") }
+    }
+    /// 本轮开始时间。交付物扫描只认这之后落盘的文件，
+    /// 否则智能体凡是"读过"的旧文件都会被当成产物。
+    @Published var agentStartedAt = Date()
+    /// 「展开其余 N 条」是一次性的查看动作，不落盘：换任务后仍从精简看起
+    @Published var agentAllSteps = false
+    /// 本轮真实落到磁盘上的产物（图片、文档、代码…）
+    @Published var agentArtifacts: [URL] = []
     private var dshClient: DSHClient?
 
     /// 当前选中的推理后端端点（不是 LLMBackend 包装，要拿到 apiKey 与 kind）
@@ -422,16 +433,77 @@ final class AppState: ObservableObject {
         agentSteps = [
             AgentStep(kind: .thought, title: "第 1 轮",
                       detail: "提交任务，模型开始规划。", session: "mm-demo-main"),
+            AgentStep(kind: .thought, title: "思考",
+                      detail: "先确认 data.txt 在不在当前目录，再决定读法。", session: "mm-demo-main"),
+            AgentStep(kind: .tool, title: "调用 fs-search",
+                      detail: "{\n  \"pattern\" : \"data.txt\",\n  \"path\" : \"/Users/sxhfut/Desktop\"\n}",
+                      session: "mm-demo-main"),
             AgentStep(kind: .tool, title: "调用 read",
                       detail: "{\n  \"file_path\" : \"data.txt\",\n  \"limit\" : 1\n}",
                       session: "mm-demo-main"),
             AgentStep(kind: .result, title: "工具结果",
-                      detail: "1: alpha line", session: "mm-demo-main"),
+                      detail: "1: alpha line\n[callId: call_a1b2c3]", session: "mm-demo-main"),
+            AgentStep(kind: .thought, title: "第 2 轮",
+                      detail: "提交任务，模型开始规划。", session: "mm-demo-main"),
+            AgentStep(kind: .tool, title: "调用 bash",
+                      detail: "{\n  \"command\" : \"wc -l data.txt\",\n  \"cwd\" : \"/Users/sxhfut/Desktop\"\n}",
+                      session: "mm-demo-main"),
+            AgentStep(kind: .result, title: "工具结果",
+                      detail: "4 data.txt", session: "mm-demo-main"),
             AgentStep(kind: .tool, title: "调用 subagent",
                       detail: "{\n  \"task\" : \"统计非空行占比\"\n}", session: "mm-demo-main"),
             AgentStep(kind: .answer, title: "答复",
                       detail: "第一行是 alpha line。", session: "child-3f9a2c71"),
         ]
+        agentArtifacts = Self.demoArtifacts()
+    }
+
+    /// 截图核对用的假交付物：真的在临时目录造两张 PNG 与一个 md。
+    ///
+    /// 造真文件而不是塞几个假 URL —— 缩略图是 `NSImage(contentsOf:)` 读出来的，
+    /// 文件不存在就只剩占位方块，看不出「交付物卡片」实际长什么样。
+    private static func demoArtifacts() -> [URL] {
+        let dir = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("mindmodel-demo-artifacts")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let specs: [(String, NSColor)] = [
+            ("hfut_rainy_1920x1080.png", NSColor(calibratedRed: 0.20, green: 0.26, blue: 0.36, alpha: 1)),
+            ("hfut_rainy_original.png",  NSColor(calibratedRed: 0.34, green: 0.40, blue: 0.46, alpha: 1)),
+        ]
+        for (name, color) in specs {
+            let u = dir.appendingPathComponent(name)
+            guard !FileManager.default.fileExists(atPath: u.path) else { continue }
+            let size = NSSize(width: 480, height: 300)
+            let img = NSImage(size: size)
+            img.lockFocus()
+            color.setFill()
+            NSBezierPath(rect: NSRect(origin: .zero, size: size)).fill()
+            NSColor(calibratedWhite: 1, alpha: 0.22).setStroke()
+            // 几道斜线纯粹是为了让缩略图看上去像张图，不是纯色块
+            for i in 0..<6 {
+                let y = CGFloat(30 + i * 45)
+                let p = NSBezierPath()
+                p.lineWidth = 1
+                p.move(to: NSPoint(x: 0, y: y))
+                p.line(to: NSPoint(x: 480, y: y + 40))
+                p.stroke()
+            }
+            img.unlockFocus()
+            if let tiff = img.tiffRepresentation,
+               let rep = NSBitmapImageRep(data: tiff),
+               let png = rep.representation(using: .png, properties: [:]) {
+                try? png.write(to: u)
+            }
+        }
+
+        let md = dir.appendingPathComponent("report.md")
+        if !FileManager.default.fileExists(atPath: md.path) {
+            try? "# 本轮结论\n\n非空行 3 / 4。\n".write(to: md, atomically: true, encoding: .utf8)
+        }
+        return [dir.appendingPathComponent("hfut_rainy_1920x1080.png"),
+                dir.appendingPathComponent("hfut_rainy_original.png"),
+                md].filter { FileManager.default.fileExists(atPath: $0.path) }
     }
 
     /// 探测本机是否装了 dsh。没装就把引擎退回内置，避免用户选了跑不起来。
@@ -2678,6 +2750,9 @@ final class AppState: ObservableObject {
         agentBusy = true
         agentError = nil
         agentSteps = []
+        agentAllSteps = false
+        agentStartedAt = Date()
+        agentArtifacts = []
         dshPlanActive = false
         dshTodos = []
         dshChildren = []
@@ -2716,6 +2791,9 @@ final class AppState: ObservableObject {
                         detail: "deepseek-harness-sdk-runtime \(v)"))
                 case .step(let s):
                     self.agentSteps.append(s)
+                    // 边跑边扫：等任务结束才扫的话，一个 40 秒的任务全程
+                    // 界面上都看不到它刚存出来的图，正是用户抱怨的那个现象。
+                    if self.agentSteps.count % 2 == 0 { self.refreshArtifacts() }
                 case .plan(let active):
                     self.dshPlanActive = active
                 case .todos(let list):
@@ -2730,6 +2808,7 @@ final class AppState: ObservableObject {
                     self.dshStatus = st
                 case .finished(let ok, let msg):
                     if !ok { self.agentError = msg }
+                    self.refreshArtifacts()
                     self.agentBusy = false
                     self.dshStatus = ""
                     self.dshClient?.stop()
@@ -2759,6 +2838,11 @@ final class AppState: ObservableObject {
         agentBusy = true
         agentError = nil
         agentSteps = []
+        agentAllSteps = false
+        // 产物扫描的基准时刻：只有比它新的文件才算本轮交付物，
+        // 否则智能体 ls 一下目录，满屏旧文件都会被当成「刚做出来的」。
+        agentStartedAt = Date()
+        agentArtifacts = []
         let model = agentModel
         let cwd = agentCwd
 
@@ -2845,6 +2929,8 @@ final class AppState: ObservableObject {
                 finalAnswer = "（达到步数上限，未给出最终答复）"
                 self.agentSteps.append(AgentStep(kind: .answer, title: "答复", detail: finalAnswer))
             }
+            self.agentArtifacts = DSHArtifactScanner.scan(steps: self.agentSteps,
+                                                          since: self.agentStartedAt)
             self.agentBusy = false
         }
     }
@@ -2904,6 +2990,15 @@ final class AppState: ObservableObject {
     func resolveConfirm(_ allow: Bool) {
         agentConfirmChoice = allow
         agentPendingConfirm = nil
+    }
+
+    /// 重扫本轮产物。路径集合没变就不赋值——`agentArtifacts` 是 @Published，
+    /// 每收到一条事件都触发一次重绘的话，长任务里界面会明显卡。
+    private func refreshArtifacts() {
+        let found = DSHArtifactScanner.scan(steps: agentSteps, since: agentStartedAt)
+        if found.map({ $0.path }) != agentArtifacts.map({ $0.path }) {
+            agentArtifacts = found
+        }
     }
 
     func stopAgent() {

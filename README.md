@@ -224,6 +224,23 @@ dsh 引擎启用时，界面上多一块「任务状态」面板，全部数据�
 用 `sdk-minimal` 模板只有 2 个工具（bash / pwsh），表现为"不管让它干什么都去调 bash"。
 应用首次启用会自动建 `mindmodel-agent` profile。
 
+### 交付物与过程密度
+
+两件事直接来自使用中的抱怨：「生成图片直接扔桌面了，界面里也看不到」和
+「溜了一大堆处理过程文字」。
+
+- **交付物卡片**：产物落在文件系统上，协议里没有「这是我做的东西」这条消息
+  （`present` 工具在 `sdk` 模板里没启用）。所以 `DSHArtifactScanner` 扫步骤文本里的
+  绝对路径 → 后缀白名单 → `stat` 验真 → 按开始时刻过滤 → 归一化去重（`/tmp` 与
+  `/private/tmp` 是同一个文件）→ 最多 12 个。图片给缩略图，其余给一行名字 + 大小，
+  点开用默认程序打开、右键在访达定位。扫描是**边跑边扫**，不是结束才扫。
+- **过程密度**：默认「精简」。藏掉轮次分隔（`第 N 轮`）与压缩提示，其余压成
+  「图标 + 标题 + 参数摘要」一行，只露最近 6 条 + 「展开其余 N 条」。
+  工具行的摘要由 `DSHStepDigest` 挑关键参数生成（`调用 read (file_path=data.txt, limit=1)`），
+  不能直接截 `detail` 第一行——那是多行 JSON，第一行永远是 `{`。
+
+细节与四个过滤条件的由来见 `docs/dsh-integration.md` §3.5 / §3.6。
+
 dsh 是 Node 运行时，所以桥的是**协议**不是实现：stdin/stdout 上的
 newline-delimited JSON-RPC 2.0，整个协议只有三个请求（`initialize` /
 `session/prompt` / `shutdown`）加四个通知（`session.event` / `session.status` /

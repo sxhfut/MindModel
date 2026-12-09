@@ -3234,6 +3234,33 @@ struct AgentView: View {
         s.dshAvailable == nil ? [AgentEngine.builtin] : AgentEngine.allCases
     }
 
+    /// 精简模式下判为噪音、直接不显示的行。
+    ///
+    /// 只摘两类：「第 N 轮」纯粹是轮次分隔符（用户看不懂也不需要看懂），
+    /// 以及上下文压缩提示（那是 dsh 自己的运维动作，不是任务的进展）。
+    /// 思考、工具、结果、答复一律留着——把工具行也藏掉，
+    /// 用户就完全不知道它跑了什么、为什么跑这么久。
+    private var meaningfulSteps: [AgentStep] {
+        s.agentSteps.filter { st in
+            if st.kind == .thought && st.title.hasPrefix("第 ") && st.title.hasSuffix(" 轮") { return false }
+            if st.title == "压缩上下文" { return false }
+            return true
+        }
+    }
+
+    /// 精简模式默认只露最近 6 条：长任务的早期步骤对「现在进行到哪」没有价值，
+    /// 但完全不给回看通道也不行，所以配一个展开按钮。
+    private var shownSteps: [AgentStep] {
+        guard s.agentCompact else { return s.agentSteps }
+        guard !s.agentAllSteps else { return meaningfulSteps }
+        let keep = 6
+        return meaningfulSteps.count > keep ? Array(meaningfulSteps.suffix(keep)) : meaningfulSteps
+    }
+
+    private var hiddenCount: Int {
+        max(0, meaningfulSteps.count - shownSteps.count)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             // 输入区
@@ -3390,6 +3417,10 @@ struct AgentView: View {
             // 任务状态（仅 dsh 引擎有数据时出现）
             if s.agentEngine == .dsh { DSHPanel() }
 
+            // 交付物：本轮真写出来/改过的文件。放在过程之前——
+            // 用户关心的是「东西在哪」，过程是次要的。
+            if !s.agentArtifacts.isEmpty { DeliveryCard() }
+
             // 步骤记录
             if s.agentSteps.isEmpty {
                 Card {
@@ -3403,10 +3434,38 @@ struct AgentView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
             } else {
-                SectionHead(title: "运行过程",
-                            sub: "模型想什么、调了什么工具、工具回了什么，全在这里")
-                ForEach(s.agentSteps) { step in
-                    AgentStepRow(step: step, isSubagent: step.isFromChild(of: s.dshMainSession))
+                HStack(spacing: 10) {
+                    SectionHead(title: "运行过程",
+                                sub: s.agentCompact
+                                    ? "只留关键行。切到「详细」看每一步的完整输入输出"
+                                    : "模型想什么、调了什么工具、工具回了什么，全在这里")
+                    Spacer()
+                    if s.agentCompact && hiddenCount > 0 {
+                        Button(s.agentAllSteps ? "收起" : "展开其余 \(hiddenCount) 条") {
+                            s.agentAllSteps.toggle()
+                        }
+                        .buttonStyle(.bordered).controlSize(.small)
+                    }
+                    if s.snapshot {
+                        HStack(spacing: 5) {
+                            Image(systemName: s.agentCompact ? "checkmark.square.fill" : "square")
+                                .font(.system(size: 12))
+                            Text("精简").font(.system(size: 12))
+                        }
+                        .foregroundStyle(s.agentCompact ? T.accent : .secondary)
+                    } else {
+                        Toggle("精简", isOn: $s.agentCompact)
+                            .toggleStyle(.switch).controlSize(.mini)
+                            .font(.system(size: 12))
+                            .help("精简只显示关键行；关掉则每一步的完整参数与输出都铺开")
+                    }
+                }
+                VStack(alignment: .leading, spacing: s.agentCompact ? 5 : 8) {
+                    ForEach(shownSteps) { step in
+                        AgentStepRow(step: step,
+                                     isSubagent: step.isFromChild(of: s.dshMainSession),
+                                     compact: s.agentCompact)
+                    }
                 }
             }
         }
@@ -3529,12 +3588,179 @@ struct DSHPanel: View {
     }
 }
 
+/// 本轮产物。用户的原话是「生成图片直接扔桌面了，在界面里也看不到」——
+/// 智能体的产出落在文件系统上，界面必须把它捞回来，否则「做完了」和「没做」看起来一样。
+///
+/// 图片给缩略图（这类交付物看一眼就知道对不对），其它文件给一行名字 + 大小。
+/// 全部可点：点缩略图用默认程序打开，右键菜单或右上按钮在访达里定位。
+struct DeliveryCard: View {
+    @EnvironmentObject var s: AppState
+
+    private var images: [URL] { s.agentArtifacts.filter { DSHArtifactScanner.isImage($0) } }
+    private var others: [URL] { s.agentArtifacts.filter { !DSHArtifactScanner.isImage($0) } }
+
+    /// 每行最多 4 张。攒多了不该把页面撑向右侧，也不该强迫用户横向滚动。
+    private var imageRows: [[URL]] {
+        stride(from: 0, to: images.count, by: 4).map {
+            Array(images[$0..<min($0 + 4, images.count)])
+        }
+    }
+
+    var body: some View {
+        Card {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 10) {
+                    SectionHead(title: "交付物",
+                                sub: "本轮新写或改过的文件，共 \(s.agentArtifacts.count) 个")
+                    Spacer()
+                    Button("在访达中显示") {
+                        NSWorkspace.shared.activateFileViewerSelecting(s.agentArtifacts)
+                    }
+                    .buttonStyle(.bordered).controlSize(.small)
+                }
+
+                if !images.isEmpty {
+                    // 不用横向 ScrollView：它在离屏渲染（ImageRenderer）里不出内容，
+                    // 截图核对时整块是空白，看不出缩略图对不对。
+                    // 手动按 4 个一行切断，行为确定，实时与离屏一致。
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(Array(imageRows.enumerated()), id: \.offset) { _, row in
+                            HStack(alignment: .top, spacing: 10) {
+                                ForEach(row, id: \.self) { u in imageTile(u) }
+                                Spacer(minLength: 0)
+                            }
+                        }
+                    }
+                }
+
+                if !others.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(others, id: \.self) { u in fileRow(u) }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func imageTile(_ u: URL) -> some View {
+        Button {
+            NSWorkspace.shared.open(u)
+        } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                Group {
+                    if let img = NSImage(contentsOf: u) {
+                        Image(nsImage: img).resizable().aspectRatio(contentMode: .fill)
+                    } else {
+                        Color.primary.opacity(0.06)
+                            .overlay(Image(systemName: "photo").foregroundStyle(.secondary))
+                    }
+                }
+                .frame(width: 168, height: 105)
+                .clipped()
+                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(T.line, lineWidth: 0.7))
+
+                Text(u.lastPathComponent)
+                    .font(.system(size: 11)).lineLimit(1).truncationMode(.middle)
+                    .frame(width: 168, alignment: .leading)
+                Text(sizeLabel(u)).font(.system(size: 10)).foregroundStyle(.secondary)
+            }
+        }
+        .buttonStyle(.plain)
+        .help("\(u.path)\n点击用默认程序打开")
+        .contextMenu {
+            Button("打开") { NSWorkspace.shared.open(u) }
+            Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting([u]) }
+            Button("拷贝路径") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(u.path, forType: .string)
+            }
+        }
+    }
+
+    private func fileRow(_ u: URL) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: iconFor(u))
+                .font(.system(size: 12)).foregroundStyle(T.accent).frame(width: 16)
+            Text(u.lastPathComponent)
+                .font(.system(size: 12)).lineLimit(1).truncationMode(.middle)
+            Text(sizeLabel(u)).font(.system(size: 10.5)).foregroundStyle(.secondary)
+            Spacer(minLength: 0)
+            Button("打开") { NSWorkspace.shared.open(u) }
+                .buttonStyle(.bordered).controlSize(.mini)
+            Button("定位") { NSWorkspace.shared.activateFileViewerSelecting([u]) }
+                .buttonStyle(.bordered).controlSize(.mini)
+        }
+        .padding(.vertical, 3)
+    }
+
+    private func iconFor(_ u: URL) -> String {
+        switch u.pathExtension.lowercased() {
+        case "md", "txt": return "doc.text"
+        case "csv", "xlsx": return "tablecells"
+        case "json": return "curlybraces"
+        case "html": return "globe"
+        case "pdf": return "doc.richtext"
+        case "zip": return "archivebox"
+        case "swift", "py", "js", "ts", "sh": return "chevron.left.forwardslash.chevron.right"
+        default: return "doc"
+        }
+    }
+
+    private func sizeLabel(_ u: URL) -> String {
+        let n = (try? FileManager.default.attributesOfItem(atPath: u.path)[.size] as? Int) ?? nil
+        guard let n else { return "—" }
+        return ByteCountFormatter.string(fromByteCount: Int64(n), countStyle: .file)
+    }
+}
+
 struct AgentStepRow: View {
     let step: AgentStep
     /// 该步骤来自子代理的会话（session 与主会话不同）
     var isSubagent: Bool = false
+    /// 精简：非答复行压成一行，答复仍完整显示
+    var compact: Bool = false
 
     var body: some View {
+        if compact && step.kind != .answer {
+            compactRow
+        } else {
+            fullCard
+        }
+    }
+
+    /// 一行式：图标 + 标题 + 参数摘要。没有卡片底色，靠行距区分——
+    /// 一屏能塞十几条，扫一眼就知道它调了什么、有没有失败。
+    ///
+    /// 标题保留（`调用 read` / `工具结果` / `思考`），摘要只放「动了什么」，
+    /// 不重复工具名：两处都写 read 会白占掉一行的宽度。
+    private var compactRow: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: icon)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(tint)
+                .frame(width: 13, alignment: .center)
+            Text(step.title)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(step.kind == .result ? Color.secondary : .primary)
+                .lineLimit(1)
+                .layoutPriority(1)
+            Text(summary)
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .lineLimit(1).truncationMode(.middle)
+            if isSubagent {
+                Text("子").font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(T.accent)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.leading, 2)
+    }
+
+    private var fullCard: some View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: icon)
                 .font(.system(size: 13, weight: .medium))
@@ -3544,7 +3770,8 @@ struct AgentStepRow: View {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Text(step.title).font(.system(size: 12, weight: .semibold))
-                    Badge(text: kindLabel, color: tint)
+                    // 答复行的标题本来就是「答复」，再挂一个「答复」徽章纯属重复
+                    if step.kind != .answer { Badge(text: kindLabel, color: tint) }
                     if isSubagent { Badge(text: "子代理", color: T.accent) }
                 }
                 Text(step.detail)
@@ -3559,6 +3786,11 @@ struct AgentStepRow: View {
         .background(RoundedRectangle(cornerRadius: 9, style: .continuous)
             .fill(Color.primary.opacity(0.04)))
         .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(T.line, lineWidth: 0.5))
+    }
+
+    /// 一行摘要。取数逻辑在 `DSHStepDigest`（可测），这里只负责选哪一路。
+    private var summary: String {
+        DSHStepDigest.summary(kind: step.kind, title: step.title, detail: step.detail)
     }
 
     var icon: String {

@@ -274,6 +274,153 @@ do {
     eq(DSHMapper.steps(from: cmd).first?.kind, .tool, "斜杠命令按工具行渲染")
 }
 
+print("\n== 精简摘要（一行式） ==")
+do {
+    // 工具的 detail 是多行 JSON，截第一行只会得到 "{"，等于没有信息
+    let json = """
+    {
+      "file_path" : "/Users/sxhfut/Desktop/data.txt",
+      "limit" : 1
+    }
+    """
+    let a1 = DSHStepDigest.toolArgs(json)
+    contains(a1, "file_path=/Users/sxhfut/Desktop/data.txt", "挑出 file_path")
+    contains(a1, "limit=1", "第二个关键参数也带上")
+    ok(a1.hasPrefix("(") && a1.hasSuffix(")"), "摘要带括号，界面里跟在工具名后面读得通")
+    ok(!a1.contains("\n"), "摘要必须是单行")
+    ok(a1 != "{", "不能退化成截第一行（这是最容易犯的错）")
+
+    // bash 这类：command 优先
+    let bash = #"{"command": "wc -l /tmp/a.txt", "cwd": "/tmp"}"#
+    let a2 = DSHStepDigest.toolArgs(bash)
+    contains(a2, "command=wc -l /tmp/a.txt", "命令原样保留（含空格）")
+
+    // 长内容要截断，否则一行摘要会把界面撑成好几屏
+    let long = "{\"prompt\": \"\(String(repeating: "x", count: 500))\"}"
+    ok(DSHStepDigest.toolArgs(long).count < 120, "长参数被截断")
+
+    // 多行字符串压成一行
+    let multi = #"{"content": "第一行\n第二行"}"#
+    let a3 = DSHStepDigest.toolArgs(multi)
+    ok(!a3.contains("\n"), "参数里的换行被压平")
+    contains(a3, "⏎", "换行留一个可见标记，提示这里原本是多行")
+
+    // 不是 JSON 的 detail（斜杠命令）要原样退回
+    eq(DSHStepDigest.toolArgs("--now"), "--now", "非 JSON 原样返回")
+    eq(DSHStepDigest.toolArgs(""), "（空）", "空 detail 给占位符")
+
+    // 结果行：取第一行，不下钻
+    eq(DSHStepDigest.firstLine("1: alpha line\n2: beta"), "1: alpha line", "结果取首行")
+    eq(DSHStepDigest.firstLine("  单行  "), "单行", "去首尾空白")
+
+    // 分类：工具走参数摘要，其它走首行
+    eq(DSHStepDigest.summary(kind: .tool, title: "调用 read", detail: json).hasPrefix("("), true,
+       "工具行走参数摘要")
+    eq(DSHStepDigest.summary(kind: .result, title: "工具结果", detail: "ok\n不显示"),
+       "ok", "结果行走首行")
+}
+
+print("\n== 交付物扫描 ==")
+do {
+    let tmp = URL(fileURLWithPath: NSTemporaryDirectory())
+        .appendingPathComponent("mm-artifact-test-\(UUID().uuidString.prefix(8))")
+    try? FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmp) }
+
+    func touch(_ name: String, _ body: String = "x") -> URL {
+        let u = tmp.appendingPathComponent(name)
+        try? body.write(to: u, atomically: true, encoding: .utf8)
+        return u
+    }
+
+    print("-- 路径提取")
+    // 普通 ASCII 路径
+    eq(DSHArtifactScanner.paths(in: "saved to /tmp/a.png done").first, "/tmp/a.png",
+       "空格后能正确断开（扩展名已知）")
+    // 中文文件名
+    let cn = DSHArtifactScanner.paths(in: "图片存到 /tmp/雨天工大.png")
+    ok(cn.contains("/tmp/雨天工大.png"), "中文文件名整条留住")
+    // 中文正文紧跟路径（没有空格）
+    let glued = DSHArtifactScanner.paths(in: "已写入 /tmp/b.md完成")
+    ok(glued.contains("/tmp/b.md"), "尾部中文被剥掉，露出真路径")
+    // 文件名里带空格
+    let sp = DSHArtifactScanner.paths(in: "输出 /tmp/我的 图.png 好了")
+    ok(sp.contains("/tmp/我的 图.png"), "文件名里的空格不被当分隔符")
+    // 引号/括号包裹
+    eq(DSHArtifactScanner.paths(in: "(\"/tmp/c.json\")").first, "/tmp/c.json", "被引号包住能取出")
+    // 前导空格
+    eq(DSHArtifactScanner.paths(in: "  /tmp/d.txt").first, "/tmp/d.txt", "前导空格不吃进路径")
+    // 非路径文本
+    eq(DSHArtifactScanner.paths(in: "没有路径，只有一个 / 斜杠").count, 0, "孤立斜杠不算路径")
+    // ~ 展开：scan 里做，paths 只负责认出来
+    ok(DSHArtifactScanner.paths(in: "~/Desktop/x.png").contains("~/Desktop/x.png"),
+       "~/ 开头的路径也要认（dsh 经常这么写）")
+
+    print("-- 真文件过滤")
+    let img = touch("shot.png")
+    let doc = touch("report.md")
+    let since = Date().addingTimeInterval(-1)
+
+    var steps: [AgentStep] = [
+        AgentStep(kind: .tool, title: "调用 bash",
+                  detail: "curl -o \(img.path) https://example.com/x"),
+        AgentStep(kind: .answer, title: "答复", detail: "已写入 \(doc.path)"),
+    ]
+    let found = DSHArtifactScanner.scan(steps: steps, since: since)
+    eq(Set(found.map { $0.lastPathComponent }), Set(["shot.png", "report.md"]),
+       "两个产物都被扫到")
+
+    // 不存在的路径不能凭空出现
+    steps.append(AgentStep(kind: .tool, title: "调用 bash", detail: "cat /tmp/根本不存在.png"))
+    eq(DSHArtifactScanner.scan(steps: steps, since: since).count, 2, "不存在的路径被丢弃")
+
+    // 旧文件不是本轮产物
+    let old = touch("old.png")
+    try? FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-3600)],
+                                           ofItemAtPath: old.path)
+    steps.append(AgentStep(kind: .answer, title: "答复", detail: "还有 \(old.path)"))
+    let after = DSHArtifactScanner.scan(steps: steps, since: since)
+    ok(!after.contains(old), "早于起始时刻的文件不算本轮交付物（避免把 ls 出来的旧文件当产物）")
+
+    // 非法后缀不认
+    let log = touch("run.log")
+    steps.append(AgentStep(kind: .answer, title: "答复", detail: log.path))
+    ok(!DSHArtifactScanner.scan(steps: steps, since: since).contains(log), "不在白名单里的后缀不算交付物")
+
+    // 目录不认（只认普通文件）
+    let dirPath = tmp.appendingPathComponent("sub.png")
+    try? FileManager.default.createDirectory(at: dirPath, withIntermediateDirectories: true)
+    steps.append(AgentStep(kind: .answer, title: "答复", detail: dirPath.path))
+    ok(!DSHArtifactScanner.scan(steps: steps, since: since).contains(dirPath), "同名目录不算产物")
+
+    // 去重：同一个文件在参数和结果里各出现一次，只报一次
+    steps.append(AgentStep(kind: .result, title: "工具结果", detail: "saved \(img.path)"))
+    let dedup = DSHArtifactScanner.scan(steps: steps, since: since)
+    eq(dedup.filter { $0.lastPathComponent == "shot.png" }.count, 1, "重复出现的路径只报一次")
+
+    // 同一个文件的两种写法（符号链接 vs realpath）也算同一个。
+    // 这不是构造出来的边界：dsh 的 fs 工具回报 `/private/tmp/x`，
+    // 模型答复里写 `/tmp/x`，实测一次任务就出现「同一张图报两遍」。
+    var alias: [AgentStep] = [
+        AgentStep(kind: .result, title: "工具结果", detail: "Created \(img.path)"),
+        AgentStep(kind: .answer, title: "答复", detail: "已写入 /private\(img.path)"),
+    ]
+    let aliasFound = DSHArtifactScanner.scan(steps: alias, since: since)
+    eq(aliasFound.count, 1, "符号链接路径与 realpath 归一化后只报一次")
+    alias.append(AgentStep(kind: .answer, title: "答复", detail: "还有 \(doc.path)"))
+    eq(DSHArtifactScanner.scan(steps: alias, since: since).count, 2, "归一化去重不影响别的文件")
+
+    // 数量上限：任务写得长时不能把整个桌面糊到界面上
+    for i in 0..<20 { _ = touch("n\(i).png") }
+    var many: [AgentStep] = []
+    for i in 0..<20 { many.append(AgentStep(kind: .answer, title: "答复", detail: "\(tmp.path)/n\(i).png")) }
+    eq(DSHArtifactScanner.scan(steps: many, since: since).count, 12, "最多 12 个（默认上限）")
+
+    // 图片判定
+    ok(DSHArtifactScanner.isImage(URL(fileURLWithPath: "/x/a.PNG")), "大写后缀也认得出是图")
+    ok(!DSHArtifactScanner.isImage(URL(fileURLWithPath: "/x/a.md")), "md 不是图")
+}
+
 print("\n== 引擎枚举 ==")
 do {
     eq(AgentEngine.allCases.count, 2, "两套引擎")

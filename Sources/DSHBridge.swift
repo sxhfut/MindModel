@@ -205,6 +205,198 @@ struct DSHTodo: Identifiable, Equatable {
     }
 }
 
+/// 从智能体的步骤里捡出「真的落到磁盘上的产物」。
+///
+/// 为什么靠扫文本而不是靠协议：dsh 有 `present` 工具（模型显式声明交付物），
+/// 但 `sdk` 模板里没启用它。模型实际的产出方式五花八门——
+/// `write` 工具、`bash` 里跑 python 存图、`cp`、`curl -o`——
+/// 唯一共同的痕迹是**工具输出或参数里出现了绝对路径**。所以扫路径、再 stat 验真。
+///
+/// 只认绝对路径，不做相对路径猜测：猜错了会把无关文件当成产物，比漏报更糟。
+enum DSHArtifactScanner {
+
+    /// 常见产物后缀。限定的目的是别把 `.log` / `.tmp` 也当交付物。
+    static let extensions: Set<String> = [
+        "png", "jpg", "jpeg", "webp", "gif", "heic", "bmp", "tiff",
+        "pdf", "md", "txt", "csv", "json", "html",
+        "docx", "xlsx", "pptx", "zip",
+        "swift", "py", "js", "ts", "sh",
+    ]
+
+    /// 从一段文本里提取形如绝对路径的候选串。用 Scanner 手写而不是正则：
+    /// 路径里带中文、空格、括号时，正则的字符类要么吞掉后续内容，要么在中文处断开，两头都不对。
+    ///
+    /// 三条规则（都是被真实误判逼出来的）：
+    /// 1. 中文算路径字符。孙老师这边的文件名很多时候是中文，按 ASCII 切会把真产物切碎。
+    /// 2. 空格先当路径字符，**当且仅当**当前串还没有已知扩展名——
+    ///    `我的 图.png` 要留住空格，`/tmp/a.txt 然后写…` 要在空格处断开。
+    /// 3. 中文正文紧跟路径时整串会粘在一起（`…/图.png完成`），
+    ///    所以额外吐一个「削掉尾部中文」的候选，让扩展名检查去挑对的那个。
+    static func paths(in text: String) -> [String] {
+        var out: [String] = []
+        var cur = ""
+
+        func looksLikePath(_ s: String) -> Bool { s.hasPrefix("/") || s.hasPrefix("~/") }
+        func flush() {
+            defer { cur = "" }
+            var c = cur
+            while c.hasSuffix(" ") { c.removeLast() }   // 空格可能是刚被当路径字符吃进来的
+            guard looksLikePath(c), !c.contains("/ "), c.count > 1 else { return }
+            out.append(c)
+            var trimmed = c
+            while let last = trimmed.last, isCJK(last) { trimmed.removeLast() }
+            if trimmed != c, looksLikePath(trimmed) { out.append(trimmed) }
+        }
+
+        for ch in text {
+            switch ch {
+            case "/":
+                // 路径从 "/" 起算。前面若攒的是正文（"saved to "），必须在斜杠处重开，
+                // 否则整串变成 "saved to /tmp/a.png"，hasPrefix("/") 一判就整条丢掉。
+                // 例外：`~` 单独攒着时要留住，否则 `~/Desktop/x.png` 会退化成 `/Desktop/x.png`。
+                if !cur.isEmpty && cur != "~" && !looksLikePath(cur) { cur = "" }
+                cur.append(ch)
+            case ".", "-", "_", "+":
+                cur.append(ch)
+            case " ":
+                // 串还没开始（前导空格）就丢掉，否则下一段 "/tmp/x" 会带着前导空格起头，
+                // 判定 hasPrefix("/") 失败，整条路径被漏掉。
+                if cur.isEmpty { break }
+                // 已带已知扩展名 → 空格是分隔符；否则当成文件名里的空格
+                if extensions.contains((cur as NSString).pathExtension.lowercased()) {
+                    flush()
+                } else {
+                    cur.append(ch)
+                }
+            case "\t", "\n", "\"", "'", ")", "]", "}", ",", ":", "=",
+                 "*", "@", "|", ";", "<", ">", "?", "（", "）", "(", "[", "{":
+                flush()
+            default:
+                if ch.isLetter || ch.isNumber || ch == "~" { cur.append(ch) }
+                else { flush() }
+            }
+        }
+        flush()
+        return out
+    }
+
+    /// 汉字 / 全角符号。用来剥掉「路径后面紧跟正文」那一截。
+    private static func isCJK(_ ch: Character) -> Bool {
+        for u in ch.unicodeScalars {
+            let v = u.value
+            if (0x4E00...0x9FFF).contains(v) || (0x3400...0x4DBF).contains(v)
+                || (0x3000...0x303F).contains(v) || (0xFF00...0xFFEF).contains(v) { return true }
+        }
+        return false
+    }
+
+    /// 扫步骤，返回真实存在、且修改时间不早于 `since` 的文件（按修改时间倒序、去重）。
+    ///
+    /// `since` 用来排除「只是读到的旧文件」——智能体常会把 cwd 里早就存在的
+    /// 文件列出来，那些不是本轮产物，显示成交付物会误导。
+    static func scan(steps: [AgentStep], since: Date, limit: Int = 12) -> [URL] {
+        var seen = Set<String>()
+        // 归一化去重：dsh 的 fs 工具在结果里回报 realpath（`/private/tmp/x`），
+        // 而模型在答复里常写符号链接路径（`/tmp/x`）。字符串不同、文件是同一个，
+        // 只按字面去重的话「交付物 2 个」里会出现两个同名文件。
+        var seenReal = Set<String>()
+        var found: [(URL, Date)] = []
+
+        for s in steps {
+            for candidate in paths(in: s.title + "\n" + s.detail) {
+                let p = (candidate as NSString).expandingTildeInPath
+                guard p.hasPrefix("/"), !seen.contains(p) else { continue }
+                seen.insert(p)
+
+                let ext = (p as NSString).pathExtension.lowercased()
+                guard extensions.contains(ext) else { continue }
+                let attrs = try? FileManager.default.attributesOfItem(atPath: p)
+                guard let attrs,
+                      (attrs[.type] as? FileAttributeType) == .typeRegular,
+                      let mtime = attrs[.modificationDate] as? Date,
+                      mtime >= since.addingTimeInterval(-2) else { continue }
+                // 归一化之后再判重（放在验真之后：不存在的路径不该挡住后面那条真路径）
+                let real = URL(fileURLWithPath: p).resolvingSymlinksInPath().path
+                guard !seenReal.contains(real) else { continue }
+                seenReal.insert(real)
+                found.append((URL(fileURLWithPath: p), mtime))
+            }
+        }
+
+        return found.sorted { $0.1 > $1.1 }.prefix(limit).map { $0.0 }
+    }
+
+    static func isImage(_ url: URL) -> Bool {
+        ["png", "jpg", "jpeg", "webp", "gif", "heic", "bmp", "tiff"]
+            .contains(url.pathExtension.lowercased())
+    }
+}
+
+/// 精简模式下「一行摘要」的取数逻辑。
+///
+/// 放在桥这一侧而不是 View 里，是为了能测：工具参数是**多行 JSON**，
+/// 直接截第一行永远得到 `{`，界面上看着像「参数没传进来」，
+/// 实际是渲染取错了字段——这种错很难靠眼睛归因。
+enum DSHStepDigest {
+
+    static func summary(kind: AgentStep.Kind, title: String, detail: String) -> String {
+        kind == .tool ? toolArgs(detail) : firstLine(detail)
+    }
+
+    /// 从工具参数（`prettyArgs` 出来的 JSON 字符串）里挑「动了什么」写到一行。
+    /// 解不出 JSON 就退回第一行原文——`命令 /xxx` 这类 detail 本来就不是 JSON。
+    static func toolArgs(_ detail: String) -> String {
+        guard let d = detail.data(using: .utf8),
+              let raw = try? JSONSerialization.jsonObject(with: d),
+              let obj = raw as? [String: Any], !obj.isEmpty else {
+            return firstLine(detail)
+        }
+        // 这些键决定这次调用到底动了什么，是用户唯一想认出的信息
+        let prefer = ["file_path", "path", "command", "prompt", "url", "query",
+                      "pattern", "dir", "task", "description", "content"]
+        var parts: [String] = []
+        var used = Set<String>()
+        for k in prefer {
+            guard let v = obj[k] else { continue }
+            parts.append("\(k)=\(flat(v, limit: 70))")
+            used.insert(k)
+            if parts.count == 2 { break }
+        }
+        // 首选键不够两个时用剩下的补：`read` 的 limit、`bash` 的 cwd 这类参数
+        // 恰恰是判断「它到底要干什么」的关键，丢掉就只剩一个光秃秃的路径。
+        if parts.count < 2 {
+            for (k, v) in obj.sorted(by: { $0.key < $1.key }) where !used.contains(k) {
+                parts.append("\(k)=\(flat(v, limit: 36))")
+                if parts.count == 2 { break }
+            }
+        }
+        return "(" + parts.joined(separator: ", ") + ")"
+    }
+
+    static func firstLine(_ s: String) -> String {
+        let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let i = t.firstIndex(of: "\n") { return String(t[t.startIndex..<i]) }
+        return t.isEmpty ? "（空）" : t
+    }
+
+    private static func flat(_ v: Any, limit: Int) -> String {
+        var s: String
+        if let str = v as? String {
+            s = str
+        } else if JSONSerialization.isValidJSONObject(v),
+                  let d = try? JSONSerialization.data(withJSONObject: v, options: [.sortedKeys]),
+                  let enc = String(data: d, encoding: .utf8) {
+            s = enc
+        } else {
+            s = "\(v)"
+        }
+        s = s.replacingOccurrences(of: "\n", with: "⏎")
+            .replacingOccurrences(of: "\t", with: " ")
+        while s.contains("  ") { s = s.replacingOccurrences(of: "  ", with: " ") }
+        return s.count > limit ? String(s.prefix(limit)) + "…" : s
+    }
+}
+
 /// 把 dsh 的 session.event 翻译成界面上那一行。返回 nil = 不渲染（噪音事件）。
 ///
 /// 事件信封实测形状：

@@ -67,6 +67,7 @@ do {
 
 let done = DispatchSemaphore(value: 0)
 var answer = ""
+var steps: [AgentStep] = []
 let t0 = Date()
 
 client.run(task: task, sessionId: "cli-" + UUID().uuidString.lowercased()) { u in
@@ -74,6 +75,7 @@ client.run(task: task, sessionId: "cli-" + UUID().uuidString.lowercased()) { u i
     case .ready(let v):
         print("[就绪] runtime \(v)  (+\(String(format: "%.2f", Date().timeIntervalSince(t0)))s)")
     case .step(let s):
+        steps.append(s)
         let tag: String
         switch s.kind {
         case .thought: tag = "思考"
@@ -100,6 +102,11 @@ client.run(task: task, sessionId: "cli-" + UUID().uuidString.lowercased()) { u i
         print(ok ? "结束：\(msg)" : "失败：\(msg)")
         print("最终答复：\(answer.isEmpty ? "（无）" : answer)")
         print("耗时 \(String(format: "%.1f", Date().timeIntervalSince(t0)))s")
+        // 交付物：界面上的「交付物」卡片就是靠这一步扫出来的。
+        // 在 CLI 里同样打出来，才能在不打开 GUI 的情况下核对扫描规则。
+        let arts = DSHArtifactScanner.scan(steps: steps, since: t0, limit: 20)
+        print("交付物 \(arts.count) 个")
+        for u in arts { print("       \(DSHArtifactScanner.isImage(u) ? "图" : "文件") · \(u.path)") }
         done.signal()
     }
 }
