@@ -133,6 +133,13 @@ struct ImageGenView: View {
         let ready = ImgRuntime.readyCount(m)
         let total = m.components.count
         let isSel = st.selectedID == m.id
+        // 可下载的组件 ≠ 全部组件。带 merge 的条目里有一件是「本机产物」，
+        // 它永远下载不到；把它算进分母，界面就会永远显示「4/5」，
+        // 读起来像「还差东西没下」，而实际只差一次合并。
+        let inputs = m.components.filter { !$0.localArtifact }
+        let inputsReady = inputs.filter { ImgRuntime.isReady($0, model: m) }.count
+        let mergeDone = m.components.filter { $0.localArtifact }
+            .allSatisfy { ImgRuntime.isReady($0, model: m) }
         // 只有「还没到 1」才算在下载。进度字典在完成后保留 1.0 用于展示，
         // 若用 != nil 判断，下完之后按钮会一直消失、只剩空标签。
         let downloading = m.components.contains { (st.dlProgress[$0.id] ?? 1) < 1 }
@@ -147,8 +154,24 @@ struct ImageGenView: View {
                     Text(m.totalText).font(.system(size: 12, design: .rounded))
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Text("组件 \(ready)/\(total)").font(.system(size: 12))
-                        .foregroundStyle(ready == total ? T.good : .secondary)
+                    if m.merge != nil {
+                        if mergeDone {
+                            Text("组件 \(total)/\(total)").font(.system(size: 12))
+                                .foregroundStyle(T.good)
+                        } else if inputsReady == inputs.count {
+                            HStack(spacing: 5) {
+                                Text("原料 \(inputsReady)/\(inputs.count)")
+                                    .font(.system(size: 12)).foregroundStyle(T.good)
+                                Badge(text: "待合并", color: T.accent)
+                            }
+                        } else {
+                            Text("原料 \(inputsReady)/\(inputs.count)")
+                                .font(.system(size: 12)).foregroundStyle(.secondary)
+                        }
+                    } else {
+                        Text("组件 \(ready)/\(total)").font(.system(size: 12))
+                            .foregroundStyle(ready == total ? T.good : .secondary)
+                    }
                     if downloading {
                         Text(st.dlLabel + (st.dlSpeed.isEmpty ? "" : " · \(st.dlSpeed)"))
                             .font(.system(size: 11)).foregroundStyle(T.accent).lineLimit(1)
@@ -157,10 +180,16 @@ struct ImageGenView: View {
                             .buttonStyle(.bordered).controlSize(.small)
                             .disabled(isSel)
                     } else if m.merge != nil {
-                        // 这套的去噪器不可能下载——只能下原料。按钮语义必须跟着改，
-                        // 否则「下载整套」会让人一直等一个永远不会出现的文件。
-                        Button("下载合并原料") { st.select(m); st.downloadAll(m) }
-                            .buttonStyle(.borderedProminent).controlSize(.small)
+                        // 原料齐了就别再喊「下载」——那会让人以为还有文件没下完，
+                        // 而真正的缺项是下面那条 mergeBar 里的合并按钮。
+                        // 这里不再补「原料已齐」徽章：右上已有「原料 4/4」，
+                        // 同排三块同义徽章只会让眼睛不知道看哪个。
+                        if inputsReady == inputs.count {
+                            EmptyView()
+                        } else {
+                            Button("下载合并原料") { st.select(m); st.downloadAll(m) }
+                                .buttonStyle(.borderedProminent).controlSize(.small)
+                        }
                     } else {
                         Button("下载整套") { st.select(m); st.downloadAll(m) }
                             .buttonStyle(.borderedProminent).controlSize(.small)
@@ -172,11 +201,16 @@ struct ImageGenView: View {
                 // 组件逐条列出：用户要能看见到底在下载什么，而不是一个「10 GB」的黑箱
                 HStack(spacing: 12) {
                     ForEach(m.components) { c in
+                        let ok = ImgRuntime.isReady(c, model: m)
                         HStack(spacing: 4) {
-                            Image(systemName: ImgRuntime.isReady(c, model: m) ? "checkmark.circle.fill" : "circle.dashed")
+                            Image(systemName: ok ? "checkmark.circle.fill" : "circle.dashed")
                                 .font(.system(size: 10))
-                                .foregroundStyle(ImgRuntime.isReady(c, model: m) ? T.good : Color.secondary)
-                            Text(c.localArtifact ? "\(c.role.label) \(c.sizeText)（本机）" : "\(c.role.label) \(c.sizeText)")
+                                .foregroundStyle(ok ? T.good : Color.secondary)
+                            // 「（本机）」太含糊：读起来像「本机已有」，而实际是
+                            // 「这一件任何仓库都没有，得在本机合出来」。缺的从来不是下载。
+                            Text(c.localArtifact
+                                 ? "\(c.role.label) \(c.sizeText)（\(ok ? "本机合并产物" : "需本机合并")）"
+                                 : "\(c.role.label) \(c.sizeText)")
                                 .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
                             if let p = st.dlProgress[c.id], p < 1 {
@@ -219,7 +253,7 @@ struct ImageGenView: View {
                     .foregroundStyle(done ? T.good : T.accent)
                 Text(done
                      ? "本机产物已就绪：\(art?.fileName ?? "")"
-                     : "这套没有现成 GGUF：要由原料在本机合并（两步，约 3–4 分钟，中途临时占用约 9.5 GB）")
+                     : "发布方只发了 LoRA 补丁\(loraText(inputs))，没有成品权重——必须由原料在本机合并（两步，约 3–4 分钟，中途临时占用约 9.5 GB）")
                     .font(.system(size: 11)).foregroundStyle(done ? Color.secondary : T.accent)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer()
@@ -255,21 +289,34 @@ struct ImageGenView: View {
         }
     }
 
+    /// 那句提示要说的是「发布方给的是补丁不是成品」，所以体积只能取 LoRA 自己那份。
+    /// 早先写成原料合计（6.1 GB），把 74 MB 的补丁说成 6.1 GB，是事实错误。
+    private func loraText(_ inputs: [ImgComponent]) -> String {
+        guard let l = inputs.first(where: { $0.role == .lora }) else { return "" }
+        return String(format: "（%.0f MB）", Double(l.bytes) / 1_000_000)
+    }
+
     /// 组件不齐时不出图。半套权重喂给 sd-cli 只会得到一个看不出所以然的报错，
     /// 不如直接把「还缺什么、点哪里」说清楚。
     private var incompleteHint: some View {
         let m = st.selected
         let missing = m.components.filter { !ImgRuntime.isReady($0, model: m) }
+        // 缺的全是本机产物 = 下载解决不了，只能合并。文案必须分开，
+        // 否则「下载整套」会让人一直等一个永远不会出现的文件。
+        let onlyLocal = !missing.isEmpty && missing.allSatisfy { $0.localArtifact }
         return Card {
             HStack(alignment: .top, spacing: 10) {
-                Image(systemName: "arrow.down.circle").foregroundStyle(T.accent)
+                Image(systemName: onlyLocal ? "arrow.triangle.merge" : "arrow.down.circle")
+                    .foregroundStyle(T.accent)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("「\(m.title)」还缺 \(missing.count) 个组件，下载完整套后这里会出现出图参数")
+                    Text(onlyLocal
+                         ? "「\(m.title)」原料已齐，只差本机合并这一步"
+                         : "「\(m.title)」还缺 \(missing.count) 个组件，下载完整套后这里会出现出图参数")
                         .font(.system(size: 13, weight: .medium))
                     Text(missing.map {
                         // 本机产物没有仓库路径可给，硬写一个 local/merge 只会误导。
                         $0.localArtifact
-                            ? "\($0.role.label)：本机合并产物（尚未生成，见清单里的「合并生成权重」）"
+                            ? "\($0.role.label)：本机合并产物（尚未生成，见上面的「合并生成权重」）"
                             : "\($0.role.label)：\($0.repo)/\($0.path)　\($0.sizeText)"
                     }.joined(separator: "\n"))
                         .font(.system(size: 11, design: .monospaced))
@@ -278,10 +325,12 @@ struct ImageGenView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer()
-                Button("下载整套（\(m.components.filter { !ImgRuntime.isReady($0, model: m) }.reduce(Int64(0)) { $0 + $1.bytes } / 1_000_000_000) GB）") {
-                    st.downloadAll(m)
+                if !onlyLocal {
+                    Button("下载整套（\(missing.reduce(Int64(0)) { $0 + $1.bytes } / 1_000_000_000) GB）") {
+                        st.downloadAll(m)
+                    }
+                    .buttonStyle(.borderedProminent).controlSize(.small)
                 }
-                .buttonStyle(.borderedProminent).controlSize(.small)
             }
         }
     }
