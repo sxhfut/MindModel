@@ -341,8 +341,11 @@ final class AppState: ObservableObject {
 
     // 智能体引擎：内置工具环 或 外部 dsh 子进程
     @Published var agentEngine: AgentEngine = .builtin {
-        didSet { UserDefaults.standard.set(agentEngine.rawValue, forKey: "mm.agentEngine") }
+        // 截图自检会临时切引擎，那种切换不能落盘——否则跑一次 MM_DEMO_DSH
+        // 就把用户的真实偏好改成 dsh 了（这个坑踩过一次）。
+        didSet { if !seedingDemo { UserDefaults.standard.set(agentEngine.rawValue, forKey: "mm.agentEngine") } }
     }
+    private var seedingDemo = false
     /// 本机 dsh 的探测结果（nil = 没装）。启动时探一次，装了才在界面给出选项。
     @Published var dshAvailable: DSHLocation?
     /// dsh 会话状态（running / idle），只用于界面显示
@@ -403,6 +406,8 @@ final class AppState: ObservableObject {
 
     /// 仅用于视觉核对的面板假数据。真实运行时一个字段都不会走到这里。
     private func seedDSHDemo() {
+        seedingDemo = true
+        defer { seedingDemo = false }
         agentEngine = .dsh
         dshPlanActive = true
         dshMainSession = "mm-demo-main"
