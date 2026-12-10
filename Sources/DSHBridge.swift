@@ -5,7 +5,7 @@ import Foundation
 // 两套引擎并存，不是替换关系：
 //
 //   .builtin —— 本文件之外的 Agent.swift，直接在 App 内跑
-//               「Ollama/OpenAI function calling + 6 个内置工具」，最多 12 步。
+//               「Ollama/OpenAI function calling + 7 个内置工具」，最多 12 步。
 //               优点是零依赖、每一步都能弹窗确认；缺点是能力天花板低：
 //               没有子代理、没有持久 shell、没有中途压缩、脚本一长就散架。
 //
@@ -38,7 +38,7 @@ enum AgentEngine: String, CaseIterable, Identifiable {
     var hint: String {
         switch self {
         case .builtin:
-            return "App 内自己跑的工具环：读/写/列/搜/联网/命令，最多 12 步。零依赖，但能力有限。"
+            return "App 内自己跑的工具环：读/写/列/搜/联网/命令/生图，最多 12 步。零依赖，但能力有限。"
         case .dsh:
             return "外部 dsh 子进程驱动：计划模式、子代理、持久 shell、技能、上下文压缩、会话续聊。需要本机有 Node 与 dsh。"
         }
