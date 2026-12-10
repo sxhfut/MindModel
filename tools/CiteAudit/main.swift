@@ -118,6 +118,30 @@ if CommandLine.arguments.dropFirst().first == "--selftest" {
         eq(CitationAudit.summary([]), "没有找到可核验的引用", "空结果不吹成「全部通过」")
     }
 
+    print("== 挑该核验哪一份 ==")
+    do {
+        let withCite = "见 arXiv:2309.10780 与 DOI 10.1038/s41598-022-23456-w"
+        let plain = "# 报告\n\n今天读了三个文件，没有引用。"
+        // 一轮任务常同时写 notes.md 和 report.md，引用在前一份里。
+        // 按「最后一份」选会漏核，还显示「0 条引用」，看着像没出问题。
+        if let p = CitationAudit.pick([("notes.md", withCite), ("report.md", plain)]) {
+            eq(p.index, 0, "带引用的是前一份，就挑前一份（不按最后一份硬选）")
+            ok(p.has, "标为「有引用」")
+        } else {
+            ok(false, "两份笔记不该挑不出来")
+        }
+        if let p = CitationAudit.pick([("a.md", plain), ("b.md", plain)]) {
+            eq(p.index, 1, "都不带引用时交回最后一份")
+            ok(!p.has, "并标为「没有引用」——自动核验据此静默结束")
+        } else {
+            ok(false, "空引用也该有返回，好让界面能提示")
+        }
+        ok(CitationAudit.pick([]) == nil, "一份文件都没有时返回 nil")
+        if let p = CitationAudit.pick([("x.md", plain), ("y.md", withCite), ("z.md", plain)]) {
+            eq(p.index, 1, "中间那份带引用就挑中间那份")
+        }
+    }
+
     print("===== \(pass) 通过 / \(fail) 失败 =====")
     exit(fail == 0 ? 0 : 1)
 }

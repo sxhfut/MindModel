@@ -40,7 +40,7 @@ echo
 echo "==> dsh 桥（Sources/DSHBridge.swift）"
 swiftc -O -swift-version 5 \
   -target arm64-apple-macos14.0 \
-  Sources/Backends.swift Sources/Agent.swift Sources/DSHBridge.swift tools/DSHTests/main.swift \
+  Sources/Backends.swift Sources/Agent.swift Sources/DSHBridge.swift Sources/ResearchSkills.swift tools/DSHTests/main.swift \
   -o "$OUT/dshtests"
 "$OUT/dshtests"
 
@@ -57,7 +57,7 @@ echo
 echo "==> 重建 dsh 跑批工具（验证 Swift 侧桥，不是验证协议）"
 swiftc -O -swift-version 5 \
   -target arm64-apple-macos14.0 \
-  Sources/Backends.swift Sources/Agent.swift Sources/DSHBridge.swift tools/DSHRun/main.swift \
+  Sources/Backends.swift Sources/Agent.swift Sources/DSHBridge.swift Sources/ResearchSkills.swift tools/DSHRun/main.swift \
   -o build/tools/dshrun 2>/dev/null
 echo "    build/tools/dshrun"
 echo
@@ -85,3 +85,19 @@ echo "    build/tools/citeaudit"
 echo
 echo "==> 引用核验（Sources/CitationAudit.swift）"
 build/tools/citeaudit --selftest
+
+echo
+echo "==> 覆盖层机器校验（交给 dsh 自己的 YAML 解析器）"
+build/tools/dshrun --validate-patch
+
+echo
+echo "==> 重建科研技能接入工具"
+swiftc -O -swift-version 5 \
+  -target arm64-apple-macos14.0 \
+  Sources/ResearchSkills.swift tools/SkillLink/main.swift \
+  -o build/tools/skilllink 2>/dev/null
+echo "    build/tools/skilllink"
+
+echo
+echo "==> 科研技能接入（Sources/ResearchSkills.swift）"
+build/tools/skilllink --selftest

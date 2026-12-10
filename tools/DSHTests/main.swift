@@ -182,6 +182,29 @@ do {
     contains(y, "model: qwen3-30b-a3b", "模型名写进去了")
     contains(y, "- id: sessions", "含会话根条目")
     contains(y, "root: /tmp/mm-sessions", "会话根写进去了")
+    // 科研技能：覆盖层必须把链接目录告诉 skill-filesystem，否则 dsh 只扫 ~/.dsh/skills，
+    // 本机技能一个也看不见（而且是**静默**看不见，agent 那边只是「没技能可用」）。
+    let ys = DSHClient.patchYAML(model: "m", sessionsRoot: "/tmp/s", cwd: "/tmp/w",
+                                skillsDir: "/tmp/mm-skills")
+    contains(ys, "- id: skill-filesystem", "按插件 id 打 skill-filesystem 补丁")
+    contains(ys, "customSkillDirs:", "用 customSkillDirs 加扫描根")
+    contains(ys, "- \"/tmp/mm-skills\"", "技能目录作为列表项写入（带引号，防路径里有空格/中文）")
+    contains(ys, "catalogDescriptionMaxLength: 120", "简介上限压到 120 字（131 条 × 500 字会吃掉上下文）")
+    // 推理档位：本地模型不认 thinking 参数，Ollama 见到 high 会 400，
+    // 而 dsh 收到 400 后静默转 idle（界面表现是「点了开始没反应」）。
+    ok(!y.contains("reasoningEffort"), "默认不碰推理档位（云端不越权改用户设置）")
+    ok(!y.contains("llm-deepseek"), "默认不碰适配器（云端保持 thinking 能力）")
+    let yt = DSHClient.patchYAML(model: "m", sessionsRoot: "/tmp/s", cwd: "/tmp/w",
+                                skillsDir: "/tmp/mm-skills", disableThinking: true)
+    contains(yt, "- id: llm-deepseek", "关 thinking 打的是适配器插件（唯一真管用的位置）")
+    contains(yt, "thinking: disabled", "写 thinking: disabled")
+    contains(yt, "reasoningEffort: off", "同时写 reasoningEffort: off（适配器要求两者配套）")
+    ok(DSHClient.disableThinking(for: BackendEndpoint(id: "l", label: "Ollama", kind: .ollamaNative,
+                                                     baseURL: "http://127.0.0.1:11434", apiKey: "")),
+       "本地端点关 thinking")
+    ok(!DSHClient.disableThinking(for: BackendEndpoint(id: "c", label: "DeepSeek", kind: .openAICompat,
+                                                      baseURL: "https://api.deepseek.com", apiKey: "k")),
+       "云端不动，保留用户设置")
     ok(!y.contains("\t"), "YAML 里不能有 tab（tab 缩进会让整条 patch 静默失效）")
     // 缩进必须两格且层级正确（实测 cat -A 核对过：`  config:` / `    provider:`）
     ok(y.contains("\n  config:\n    provider: deepseek-official\n    model: qwen3-30b-a3b"),

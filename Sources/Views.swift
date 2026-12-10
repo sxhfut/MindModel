@@ -3539,6 +3539,19 @@ struct AgentView: View {
                          : "开关关着时，模型要写文件或跑命令会先弹窗问你是否放行；纯读操作（读文件、列目录、搜索）不需要授权。")
                         .font(.system(size: 12)).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+                    if s.agentEngine == .dsh, !s.skillLinkNote.isEmpty {
+                        HStack(spacing: 5) {
+                            Image(systemName: "books.vertical")
+                                .font(.system(size: 11))
+                            Text(s.skillLinkNote)
+                                .font(.system(size: 11, design: .monospaced))
+                            Text("· 启动任务时自动挂载，改动在 ~/.workbuddy/skills 里即时生效")
+                                .font(.system(size: 11))
+                        }
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .help("技能目录是每轮任务启动前注入的：文献检索、引用核验、数据分析、写作与审稿回复。")
+                    }
                 }
             }
 
@@ -3761,10 +3774,23 @@ struct CiteAuditCard: View {
                     .disabled(s.citeRunning)
                 }
 
+                if s.citeRunning && s.citeResults.isEmpty {
+                    Text("正在逐个解析 arXiv id / DOI，再比对笔记里写的标题。一条一条打网络，十几条要等一会儿。")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
                 if !s.citeResults.isEmpty {
-                    Text("核验对象：\(s.citeFile)")
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(.secondary).lineLimit(1).truncationMode(.head)
+                    HStack(spacing: 6) {
+                        Text("核验对象：\(s.citeFile)")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.secondary).lineLimit(1).truncationMode(.head)
+                        if s.citeAuto {
+                            Text("任务结束时自动跑")
+                                .font(.system(size: 9))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                     VStack(alignment: .leading, spacing: 4) {
                         ForEach(Array(s.citeResults.prefix(8).enumerated()), id: \.offset) { _, r in
                             HStack(alignment: .top, spacing: 6) {

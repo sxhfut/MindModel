@@ -710,19 +710,55 @@ final class DSHClient {
     ///
     /// 为什么不复用仓库里那份 local-omlx.patch.yml：那份是给人手动跑探针用的，
     /// 模型名写死成 example；App 里模型名来自界面选择，必须每次按当前选择生成。
-    static func writePatch(model: String, sessionsRoot: String, cwd: String) throws -> String {
+    static func writePatch(model: String, sessionsRoot: String, cwd: String,
+                           disableThinking: Bool = false) throws -> String {
         let dir = NSHomeDirectory() + "/Library/Application Support/MindModel"
         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+
         let path = dir + "/dsh.patch.yml"
-        try patchYAML(model: model, sessionsRoot: sessionsRoot, cwd: cwd)
+        try patchYAML(model: model, sessionsRoot: sessionsRoot, cwd: cwd,
+                      disableThinking: disableThinking)
             .write(toFile: path, atomically: true, encoding: .utf8)
         return path
     }
 
+    /// 本地端点要不要关掉 thinking。
+    ///
+    /// 本地模型（qwen / llama / mindchan 这些）不认 thinking 参数，Ollama 见到
+    /// `reasoning_effort: high` 直接 400，而 dsh 收到 400 后静默转 idle。
+    /// 所以本地一律关掉：要推理档位得等模型自己支持 thinking，
+    /// 这里替它猜只会换来「点了开始没反应」。云端保持默认，不越权改用户设置。
+    static func disableThinking(for endpoint: BackendEndpoint) -> Bool {
+        endpoint.isLocal
+    }
+
     /// 覆盖层正文。抽成纯函数是为了能单测：YAML 缩进错一格，
     /// dsh 会静默忽略整条 patch（config 不生效但不报错），排查起来极费劲。
-    static func patchYAML(model: String, sessionsRoot: String, cwd: String) -> String {
-        """
+    static func patchYAML(model: String, sessionsRoot: String, cwd: String,
+                          skillsDir: String = ResearchSkills.linkDir(),
+                          disableThinking: Bool = false) -> String {
+        // 本地端点为什么要关 thinking：
+        // 用户级设置里 `agent-default-model.reasoningEffort: high` 会被原样带进请求
+        // （实测请求体 `reasoning_effort: "high"`）。本地模型大多不认这个参数，
+        // Ollama 直接 400：`"qwen25-3b-q4km:latest" does not support thinking`。
+        // dsh 收到 400 后**不报错**、直接转 idle —— 界面上就是「点了开始，什么都没发生」。
+        //
+        // 绕了一圈才找到能生效的开关：`agent-default-model` 的 config 里写 reasoningEffort
+        // 是无效的（dsh README 写明它「belongs to the settings layer」，写进去被静默忽略，
+        // 请求里照旧是 high）；把 settings 文档单独指一份也没能改变请求。
+        // 真正管用的是 llm-deepseek 适配器自己的两个字段——它的源码里有一条约束：
+        //   if (config.thinking === "disabled" && reasoningEffort !== "off") throw
+        // 所以两个一起写：thinking 关掉，档位写 off。实测请求里就不再带 reasoning_effort。
+        let think = disableThinking ? """
+
+        # 本地模型不认 thinking 参数（Ollama 会 400），两个字段必须一起写：
+        # 适配器里明确要求 thinking=disabled 时 reasoningEffort 只能是 off。
+        - id: llm-deepseek
+          config:
+            thinking: disabled
+            reasoningEffort: off
+        """ : ""
+        return """
         # 由 MindModel 生成的覆盖层。改动会在下一次启动智能体时被覆盖，不要手改。
         - id: agent-default-model
           config:
@@ -750,6 +786,20 @@ final class DSHClient {
         - id: approval
           config:
             policy: never
+
+        # 科研技能：把 ~/.mindmodel/skills（ResearchSkills 建的链接目录）加进扫描根。
+        # dsh 默认只看 ~/.dsh/skills 与 <project>/.dsh/skills，那里没有我们的技能。
+        - id: skill-filesystem
+          config:
+            customSkillDirs:
+              - \(yamlScalar(skillsDir))
+
+        # 技能目录在**每次请求之前**整份注入。默认每条简介上限 500 字，
+        # 一百多条就是几万字，本地 32K 上下文会被吃掉一大块。压到 160 字：
+        # 够看清「这技能是干什么的」，正文等模型真要用时再加载。
+        - id: tool-skill
+          config:
+            catalogDescriptionMaxLength: 120\(think)
         """
     }
 

@@ -379,6 +379,153 @@ DSH_CWD=/tmp/某目录 build/tools/dshrun "读 data.txt 第一行，只回答内
    不存在，应用会用 `sdk` 模板现场建一个（十几秒）。不要手工改成 `sdk-minimal`——
    那样工具会从 14 个掉到 2 个，表现为"什么都不会干"。
 
+## 七、科研搭子的两块：技能目录 + 引用核验
+
+「智能体」这个页签若只停在「能调工具」，它是通用 agent，不是科研助理。
+科研场景真正卡人的不是会不会调 bash，而是两件事：**该走的流程走没走**、
+**引用能不能追溯**。这两块各自补了一次，都已实测。
+
+### 7.1 把 100 个技能里科研线的那 23 个挂进去
+
+dsh 的技能发现只扫四个根：
+
+| 优先级 | 来源 | 路径 |
+|---|---|---|
+| 100 | project-dsh | `<project>/.dsh/skills` |
+| 200 | project-agents | `<project>/.agents/skills` |
+| 300 | custom | `Config.customSkillDirs` |
+| 400 | user-dsh | `<dshHome>/skills` |
+| 500 | user-agents | `<agentsHome>/skills` |
+
+本机的技能在 `~/.workbuddy/skills`（100 个目录，每个一个 `SKILL.md`），
+**一个都不在上面那几个根里**。位置对不上，agent 那边看到的是「没有技能」，
+而且不报错。
+
+做法（`Sources/ResearchSkills.swift`）：把科研线要用到的 23 个用**符号链接**
+挂到 `~/.mindmodel/skills`，再用覆盖层把它加进 `customSkillDirs`：
+
+```yaml
+- id: skill-filesystem
+  config:
+    customSkillDirs:
+      - "/Users/<u>/.mindmodel/skills"
+```
+
+为什么是链接不是复制：技能会被持续更新。复制出来的是一份快照，几周后
+悄悄过期，界面上看不出来——「看起来接上了其实接的是旧版本」这种最难查。
+
+为什么只挂 23 个不是 100 个：技能目录在**每次请求之前整份注入**。
+本机 dsh 自己已经装了 108 个（`agency-*` 那批），加上我们的 23 个，
+合成后是 **131 条 / 20419 字符 ≈ 6.4K token**（每条简介压到 120 字之后）。
+全挂 100 个、每条按默认 500 字上限，会到十几万字符——本地 32K 上下文直接没了。
+所以覆盖层里同时写 `catalogDescriptionMaxLength: 120`。
+
+实测证据（把 dsh 发出的原始请求截下来看，不是看配置）：
+
+```
+目录条目: 131 ｜ 技能目录消息长度: 20419 字符 ≈ 6381 tokens
+我们的 23 个全部在目录里: True
+工具面: 25 个，含 skill
+```
+
+`tools/SkillLink --install` 可以单独验证挂载，`--selftest` 有 23 项断言
+（含 CRLF 行尾那一项，见下面的坑）。
+
+### 7.2 引用核验：提示词压不住编造，就上机器闸门
+
+实测：明确写了「不要编造、检索不到就不写」之后，agent 仍然交出
+三个**真实存在但内容完全错配**的 arXiv 号 + 三个 404 DOI，并声称
+「严格遵循检索不到就不写」。
+
+所以加了 `Sources/CitationAudit.swift`：从笔记里抽 arXiv id / DOI，
+逐个解析真实标题，与写的标题做词覆盖比对，判定四档：
+
+| 判定 | 含义 |
+|---|---|
+| 通过 | 标识可解析，标题覆盖 ≥ 50%（或只给了号） |
+| 标题错配 | 标识真实，但标题对不上——最隐蔽，编号看着完全正常 |
+| 标识不存在 | arXiv 回 Error entry / Crossref 404 |
+| 无法核验 | 网络拿不到。**绝不等于通过** |
+
+跑真实案例的结果（`build/tools/citeaudit`）：
+
+```
+[标题错配] arXiv:2305.12345 ｜实际：Overspinning a rotating black hole ...
+[标识不存在] DOI 10.1038/s41598-022-23456-w
+6 条引用：通过 0，有问题 6，无法核验 0
+```
+
+界面上的 `CiteAuditCard` 把这四档摊开，红字说明「有问题的条目不能进论文
+或申报书」。**任务收尾自动跑一次**（`autoAuditIfNeeded`）：只对确实带
+引用标识的那份笔记发起核验，普通任务不会多出这张卡片、也不会白打一轮网络。
+之所以改成自动，是因为用户忙起来不会想起点它，而没核验过的引用清单等于交付物不可用。
+
+### 7.3 顺带修掉的：本地模型跑不起来 dsh
+
+排查技能注入时撞出来的真问题，比技能本身严重：**本地 Ollama 模型在 dsh 里
+根本跑不起来**。表现是「点了开始，界面什么都没发生」，0.7 秒后转 idle，
+既没有答复也没报错。
+
+根因链条是这样的：
+
+1. 用户级设置 `~/.dsh/settings.yaml.imported` 里有
+   `agent-default-model.reasoningEffort: high`；
+2. dsh 把它原样带进请求：`reasoning_effort: "high"`；
+3. 本地模型大多不支持 thinking，Ollama 直接 400：
+   `{"error":{"message":"\"qwen25-3b-q4km:latest\" does not support thinking"}}`
+4. **dsh 收到 400 后不报错，直接转 idle** —— 界面上就是「没反应」。
+
+三个弯路，都已验证是死路：
+
+| 写法 | 结果 |
+|---|---|
+| 在 `agent-default-model` 的 `config` 里写 `reasoningEffort: none` | 被静默忽略。dsh README 写明它「belongs to the settings layer」，不是 config 字段 |
+| 把 `settings` 插件的 `path` 指向一份自建设置文档 | 请求照旧 `reasoning_effort: high` |
+| 给 `llm-pi-ai` 加 `providers.deepseek-official` | 启动即失败：`configurable provider "deepseek-official" is already declared`（已被 `llm-deepseek` 占用） |
+
+真正管用的是 `llm-deepseek` 适配器自己的两个字段（它源码里有一条约束：
+`thinking === "disabled"` 时 `reasoningEffort` 只能是 `"off"`）：
+
+```yaml
+- id: llm-deepseek
+  config:
+    thinking: disabled
+    reasoningEffort: off
+```
+
+只在**本地端点**写这一段（`DSHClient.disableThinking(for:)`），云端不动——
+她的 dsh CLI 要保留 thinking。修完实测：
+
+```
+[答复] 1 + 1 等于 2。
+耗时 4.6s            ← 之前是 0.7s + 无答复
+```
+
+### 7.4 这一节的三个坑
+
+1. **覆盖层 YAML 缩进错一格，整份补丁被丢掉**，而 dsh 只在 stderr 里说一句
+   `YAMLException: bad indentation of a mapping entry`，然后退回用户设置。
+   表现同样是「点了没反应」。现在 `make-test.sh` 里有一条
+   `build/tools/dshrun --validate-patch`：把生成的覆盖层交给 **dsh 自己的
+   YAML 解析器**过一遍，并核对三项配置是否进了合成树。
+2. **Swift 把 `\r\n` 当成一个 Character**，`split(separator: "\n")` 一分不切开。
+   一份 CRLF 行尾的 `SKILL.md`（`global-biblio-base-yan` 就是）会被自己的校验
+   误判成「坏技能」。改用 `(head as NSString).components(separatedBy: .newlines)`。
+   `dsh` 那边有 `replace(/\r$/, "")`，它本来就认。
+3. **技能挂载是静默失败**：目录不存在、链接断了、`SKILL.md` 缺 frontmatter，
+   dsh 全都不报错，只是「没有这个技能」。所以 `ResearchSkills.visible()`
+   自己重数一遍（顺链接读 `SKILL.md` 首行），`--install` 有问题时非零退出。
+
+### 7.5 边界：模型会不会真去用技能
+
+不会自动用。实测让 `qwen25-3b` 加载 `literature-review`，它**没有调 `skill`
+工具**，而是在答复里编了一段 `<skill><content>...</content></skill>`——
+目录里只有「名字 + 120 字简介」，正文它看不见，于是编了。
+
+这是模型能力问题，不是接线问题：工具面 25 个里 `skill` 在，23 个技能在目录里，
+`skill` 调用路径由 dsh 提供。3B 级别的模型不要指望它按章程办事；
+要它真按流程走，得用能稳定遵循工具调用的模型。
+
 ## 六、两套引擎怎么选
 
 | | 内置 | dsh |

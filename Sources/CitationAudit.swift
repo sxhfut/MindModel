@@ -252,6 +252,25 @@ enum CitationAudit {
         return first.isEmpty ? nil : first
     }
 
+    // MARK: 该核验哪一份
+
+    /// 从多份笔记里挑出该核验的那一份，返回下标与「有没有引用」。
+    ///
+    /// 规则：从后往前找第一份**带引用**的。为什么不是直接取最后一份——
+    /// agent 常常一轮同时写 `notes.md` 和 `report.md`，引用在前一份里，
+    /// 按最后一份选会漏核，卡片还显示「0 条引用」，看着像没出问题。
+    ///
+    /// 一份都不带时把最后一份交回去并标 `has=false`：自动核验据此静默结束
+    /// （普通任务不该多出这张卡片），手动核验据此提示「这份里没有引用」。
+    static func pick(_ docs: [(name: String, text: String)]) -> (index: Int, has: Bool)? {
+        guard !docs.isEmpty else { return nil }
+        for i in stride(from: docs.count - 1, through: 0, by: -1)
+        where !parse(docs[i].text).isEmpty {
+            return (i, true)
+        }
+        return (docs.count - 1, false)
+    }
+
     // MARK: 报告
 
     static func summary(_ results: [CiteResult]) -> String {

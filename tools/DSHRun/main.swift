@@ -24,6 +24,70 @@ if args.first == "--hint" {
     print(DSHResearch.hint(), terminator: "")
     exit(0)
 }
+// `--patch` 打印覆盖层正文。给 make-test 用：YAML 缩进错一格，
+// dsh 会拒掉整份覆盖层并退回用户设置（实测踩过一次，界面表现是「点了没反应」）。
+// 所以每次测试都把它过一遍真正的 YAML 解析器，而不是靠肉眼看缩进。
+// `--validate-patch` 把生成的覆盖层交给 dsh 自己的 YAML 解析器过一遍。
+// 为什么用 dsh 解析而不是本机找个 yaml 库：它才是真正的判官——
+// 缩进错一格，dsh 报 `YAMLException: bad indentation` 并**丢掉整份覆盖层**，
+// 然后退回用户设置。界面上的表现只是「点了开始没反应」，看不出是补丁坏了。
+if args.first == "--validate-patch" {
+    guard let loc = DSHLocation.discover() else {
+        print("跳过：本机没找到 dsh")
+        exit(0)
+    }
+    let local = BackendEndpoint(id: "l", label: "Ollama", kind: .ollamaNative,
+                                baseURL: "http://127.0.0.1:11434", apiKey: "")
+    let body = DSHClient.patchYAML(model: "qwen25-3b-q4km:latest",
+                                   sessionsRoot: "/tmp/mm-sessions", cwd: "/tmp/mm-work",
+                                   skillsDir: "/tmp/mm-skills",
+                                   disableThinking: true)
+    let tmp = NSTemporaryDirectory() + "mm-patch-validate.yml"
+    try? body.write(toFile: tmp, atomically: true, encoding: .utf8)
+
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: loc.node)
+    p.arguments = [loc.binJS, "--profile", loc.profile, "--patch", tmp, "--dump-config"]
+    let pipe = Pipe()
+    p.standardOutput = pipe
+    p.standardError = pipe
+    do { try p.run() } catch {
+        print("跑不起来 dsh：\(error.localizedDescription)")
+        exit(1)
+    }
+    let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+    p.waitUntilExit()
+    var bad = 0
+    if p.terminationStatus != 0 {
+        print("  FAIL dsh 拒绝这份覆盖层（退出码 \(p.terminationStatus)）")
+        if let line = out.split(separator: "\n").first(where: { $0.contains("YAMLException") }) {
+            print("       \(line)")
+        }
+        bad += 1
+    } else {
+        print("  ok   覆盖层被 dsh 接受（退出码 0）")
+    }
+    for (needle, what) in [("thinking: disabled", "thinking 关掉生效"),
+                           ("customSkillDirs", "技能目录生效"),
+                           ("catalogDescriptionMaxLength: 120", "简介上限生效")] where !out.contains(needle) {
+        print("  FAIL 合成后的配置里看不到「\(what)」")
+        bad += 1
+    }
+    if bad == 0 { print("  ok   三项配置都进了合成树") }
+    print("===== \(bad == 0 ? "1" : "0") 通过 / \(bad) 失败 =====")
+    exit(bad == 0 ? 0 : 1)
+}
+
+if args.first == "--patch" {
+    let local = BackendEndpoint(id: "l", label: "Ollama", kind: .ollamaNative,
+                                baseURL: "http://127.0.0.1:11434", apiKey: "")
+    print(DSHClient.patchYAML(model: "qwen25-3b-q4km:latest",
+                              sessionsRoot: "/tmp/mm-sessions", cwd: "/tmp/mm-work",
+                              skillsDir: "/tmp/mm-skills",
+                              disableThinking: true),
+          terminator: "")
+    exit(0)
+}
 let task = args.joined(separator: " ")
 let env = ProcessInfo.processInfo.environment
 let model = env["DSH_MODEL"] ?? "qwen3-30b-a3b"
@@ -51,7 +115,8 @@ let ep = BackendEndpoint(id: "cli", label: "oMLX", kind: .openAICompat,
 let sessionsRoot = NSTemporaryDirectory() + "mm-dsh-cli-sessions"
 let patch: String
 do {
-    patch = try DSHClient.writePatch(model: model, sessionsRoot: sessionsRoot, cwd: cwd)
+    patch = try DSHClient.writePatch(model: model, sessionsRoot: sessionsRoot, cwd: cwd,
+                                     disableThinking: DSHClient.disableThinking(for: ep))
 } catch {
     print("写覆盖层失败：\(error.localizedDescription)")
     exit(2)

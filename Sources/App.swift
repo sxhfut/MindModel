@@ -373,12 +373,16 @@ final class AppState: ObservableObject {
     /// 否则智能体凡是"读过"的旧文件都会被当成产物。
     @Published var agentStartedAt = Date()
     /// 「展开其余 N 条」是一次性的查看动作，不落盘：换任务后仍从精简看起
-    /// 引用核验结果。agent 写完文献笔记后由用户点一次核验——提示词压不住编造，
-    /// 实测它会把真实 arXiv 号安上假标题（2305.12345 是黑洞物理论文）。
+    /// 引用核验结果。agent 写完文献笔记后**收尾自动跑一次**（也可手点重跑）——
+    /// 提示词压不住编造，实测它会把真实 arXiv 号安上假标题（2305.12345 是黑洞物理论文）。
     @Published var citeResults: [CiteResult] = []
     @Published var citeSummary = ""
     @Published var citeRunning = false
+    /// 这批结果是自动跑出来的（界面据此加一句「任务结束时自动核验」）
+    @Published var citeAuto = false
     @Published var citeFile = ""
+    /// 科研技能接入状况（`ResearchSkills.install` 的结论，一行文字）
+    @Published var skillLinkNote = ""
     @Published var agentAllSteps = false
     /// 本轮真实落到磁盘上的产物（图片、文档、代码…）
     @Published var agentArtifacts: [URL] = []
@@ -504,6 +508,8 @@ final class AppState: ObservableObject {
                 note: "arXiv:2309.10780 标题吻合（覆盖 100%）"),
         ]
         citeSummary = CitationAudit.summary(citeResults)
+        citeAuto = true   // 真实任务收尾会自动跑（autoAuditIfNeeded），造数按真实形态给
+        skillLinkNote = ResearchSkills.summary(ResearchSkills.install())
     }
 
     /// 截图核对用的假交付物：真的在临时目录造两张 PNG 与一个 md。
@@ -2904,19 +2910,45 @@ final class AppState: ObservableObject {
         agentArtifacts.filter { $0.pathExtension.lowercased() == "md" }
     }
 
+    /// 挑出「真正带引用」的那份 markdown。
+    ///
+    /// 任务结束时自动核验要用它：一份普通 report.md 里没有 arXiv id 也没有 DOI，
+    /// 拉去打网络只会白等；更糟的是卡片会跳出来显示「0 条引用」，看着像出了事。
+    /// 所以先本地解析一遍，有引用才进网络核验。挑选规则本身放在
+    /// `CitationAudit.pick`（纯函数，命令行可测），这里只负责读盘与路径映射。
+    private func citedMarkdown() -> (url: URL, text: String, has: Bool)? {
+        var reads: [(url: URL, text: String)] = []
+        for f in citeCandidates {
+            guard let t = try? String(contentsOf: f, encoding: .utf8) else { continue }
+            reads.append((f, t))
+        }
+        guard let p = CitationAudit.pick(reads.map { ($0.url.lastPathComponent, $0.text) })
+        else { return nil }
+        let hit = reads[p.index]
+        return (hit.url, hit.text, p.has)
+    }
+
     /// 核验这些 markdown 里的 arXiv id / DOI，把逐条结论摊给用户。
-    /// 为什么必须人工点：核验要打网络，任务一结束就自动跑会让「空闲」状态骗人。
-    func auditAgentCitations() {
-        guard let f = citeCandidates.last else {
-            toast = "本轮没有 markdown 交付物可核验"
+    ///
+    /// `auto` 为真表示是任务收尾自动触发的（见 `runAgentDSH`）：
+    /// 自动模式只做「有引用就核验」，没有引用就安静结束，不弹 toast 打扰。
+    /// 手动模式（用户点按钮）则如实反馈「这轮没有可核验的东西」。
+    func auditAgentCitations(auto: Bool = false) {
+        guard let pick = citedMarkdown() else {
+            if !auto { toast = "本轮没有 markdown 交付物可核验" }
             return
         }
-        guard let text = try? String(contentsOf: f, encoding: .utf8) else {
-            toast = "读不出 \(f.lastPathComponent)"
+        guard pick.has else {
+            if !auto {
+                toast = "\(pick.url.lastPathComponent) 里没有 arXiv id 或 DOI"
+            }
             return
         }
+        let f = pick.url
+        let text = pick.text
         citeFile = f.lastPathComponent
         citeRunning = true
+        citeAuto = auto
         citeSummary = ""
         citeResults = []
         Task { [weak self] in
@@ -3091,9 +3123,15 @@ final class AppState: ObservableObject {
         let cwd = agentCwd
         let root = NSHomeDirectory() + "/Library/Application Support/MindModel/dsh-sessions"
 
+        // 技能接入先于覆盖层：覆盖层里写的就是这个链接目录，
+        // 目录没建好，dsh 扫到一个空根，agent 那边看到「零个技能」却不报错。
+        let sk = ResearchSkills.install()
+        skillLinkNote = ResearchSkills.summary(sk)
+
         let patch: String
         do {
-            patch = try DSHClient.writePatch(model: model, sessionsRoot: root, cwd: cwd)
+            patch = try DSHClient.writePatch(model: model, sessionsRoot: root, cwd: cwd,
+                                             disableThinking: DSHClient.disableThinking(for: ep))
         } catch {
             agentError = "写 dsh 覆盖层失败：\(error.localizedDescription)"
             return
@@ -3105,10 +3143,22 @@ final class AppState: ObservableObject {
         agentAllSteps = false
         agentStartedAt = Date()
         agentArtifacts = []
+        citeResults = []
+        citeSummary = ""
+        citeAuto = false
         dshPlanActive = false
         dshTodos = []
         dshChildren = []
         dshStatus = "启动中"
+        if sk.linked.isEmpty {
+            agentSteps.append(AgentStep(
+                kind: .thought, title: "科研技能没接上",
+                detail: "\(ResearchSkills.sourceDir()) 下没有可挂的技能；这一轮模型只能靠自己的常识办事，引用尤其要盯。"))
+        } else {
+            agentSteps.append(AgentStep(
+                kind: .thought, title: "科研技能已接入 \(sk.linked.count) 个",
+                detail: "文献检索、引用核验、数据分析、写作与审稿回复这条链上的技能，模型可以按需加载。"))
+        }
         let client = DSHClient(location: loc, cwd: cwd, patchPath: patch,
                                env: DSHClient.environment(for: ep))
         client.currentModel = model
@@ -3178,6 +3228,7 @@ final class AppState: ObservableObject {
                     self.dshStatus = ""
                     self.dshClient?.stop()
                     self.dshClient = nil
+                    self.autoAuditIfNeeded()
                 }
             }
         }
@@ -3302,7 +3353,19 @@ final class AppState: ObservableObject {
             self.agentArtifacts = DSHArtifactScanner.scan(steps: self.agentSteps,
                                                           since: self.agentStartedAt)
             self.agentBusy = false
+            self.autoAuditIfNeeded()
         }
+    }
+
+    /// 任务收尾时自动核验引用。
+    ///
+    /// 为什么不在收尾后等用户手点：核验才是「科研助理」的可用性底线——
+    /// 一份没核验过的引用清单不能进论文，等于交付物不可用。用户忙起来不会想起点它。
+    /// 只对**确实带 arXiv id / DOI** 的笔记发起核验（判据在 `citedMarkdown`），
+    /// 所以普通任务不会多出这张卡片，也不会白打一轮网络。
+    private func autoAuditIfNeeded() {
+        guard !citeCandidates.isEmpty else { return }
+        auditAgentCitations(auto: true)
     }
 
     private func toolMsg(_ call: ToolCall, ok: Bool, output: String) -> [String: Any] {

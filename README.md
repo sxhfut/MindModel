@@ -324,7 +324,35 @@ DSH_CWD=/tmp/某目录 build/tools/dshrun "读 data.txt 第一行，只回答内
 ```
 
 两条命令不可互相替代：探针验协议，`dshrun` 验桥。事件映射、帧判别、覆盖层生成
-与端点拼装共 66 项断言，夹具是真实抓下的协议帧（`tools/DSHTests/fixtures/`）。
+与端点拼装共 166 项断言，夹具是真实抓下的协议帧（`tools/DSHTests/fixtures/`）。
+
+### 科研搭子：技能目录与引用核验
+
+外部引擎要当科研助理用，光「能调工具」不够，还得**该走的流程走得到**、
+**引用停得住**。这两块各补了一层（细节与实测数据见 `docs/dsh-integration.md` §七）：
+
+- **技能接入**：dsh 只扫 `~/.dsh/skills`、`<project>/.dsh/skills` 这几个根，
+  而本机的技能在 `~/.workbuddy/skills`——位置对不上，agent 看到的是「没有技能」，
+  且不报错。现在把科研线那 23 个（文献综述、引用核验、统计分析、绘图、
+  写作与审稿回复、申报、降 AIGC）用符号链接挂到 `~/.mindmodel/skills`，
+  覆盖层里加 `customSkillDirs`。实测合成后目录共 131 条（其中 108 条来自 dsh 自带），
+  约 2 万字符；简介上限压到 120 字，否则本地 32K 上下文会被目录吃掉。
+- **引用核验**：提示词压不住编造（实测：明确禁止后仍写出三个真实但错配的 arXiv 号
+  加三个 404 DOI，并声称「严格遵循」）。所以加机器闸门：逐条解析 arXiv id / DOI、
+  比对标题、判「通过 / 标题错配 / 标识不存在 / 无法核验」，网络失败一律不算通过。
+  任务收尾自动跑，只对确实带引用标识的笔记发起。
+
+```bash
+build/tools/skilllink --install     # 挂技能（幂等，顺带清理过期链接）
+build/tools/citeaudit 笔记.md        # 核验引用，有问题非零退出
+```
+
+顺带修掉一个更严重的问题：本地 Ollama 模型在 dsh 里**根本跑不起来**——
+用户级设置里的 `reasoningEffort: high` 被原样带进请求，Ollama 对不支持 thinking
+的模型直接 400，而 dsh 收到 400 后**不报错、直接转 idle**，界面表现是
+「点了开始什么都没发生」。修法在覆盖层里对本地端点写
+`llm-deepseek.thinking: disabled` + `reasoningEffort: off`（三个想当然的写法都已验证是死路，
+见文档）。修完实测 4.6 秒出答复。
 
 已知限制、踩坑记录与实测数据见 `docs/dsh-integration.md`。
 
