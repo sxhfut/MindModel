@@ -3034,18 +3034,22 @@ struct ChatView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "clock.arrow.circlepath")
                         .font(.system(size: 11)).foregroundStyle(.secondary)
+                    if !s.chatSessions.isEmpty {
+                        SearchBox(placeholder: "搜会话", text: $s.chatQuery, width: 132)
+                            .help("按标题过滤。会话攒到十几条之后，下拉里靠肉眼翻不现实")
+                    }
                     if s.snapshot {
                         Text(currentChatTitle).font(.system(size: 12))
                             .foregroundStyle(.secondary)
-                            .frame(width: 230, alignment: .leading)
+                            .frame(width: 200, alignment: .leading)
                     } else {
                         Picker("", selection: chatPickBinding) {
                             Text("新会话").tag("")
-                            ForEach(s.chatSessions) { m in
+                            ForEach(s.filteredChatSessions) { m in
                                 Text(m.title).tag(m.id)
                             }
                         }
-                        .labelsHidden().frame(width: 230).controlSize(.small)
+                        .labelsHidden().frame(width: 200).controlSize(.small)
                         .help("切换会话。历史存在 ~/Library/Application Support/MindModel/chat")
                     }
                     Button("新建") { s.newChat() }
@@ -3063,11 +3067,39 @@ struct ChatView: View {
                     .buttonStyle(.bordered).controlSize(.small)
                     .tint(T.bad)
                     .disabled(s.chatSessionID.isEmpty)
+                    Button("导出") { s.exportCurrentChat() }
+                        .buttonStyle(.bordered).controlSize(.small)
+                        .disabled(s.chatSessionID.isEmpty)
+                        .help("导出为 Markdown + img/ 目录，落在桌面")
+                    Button("全部") { s.exportAllChats() }
+                        .buttonStyle(.bordered).controlSize(.small)
+                        .disabled(s.chatSessions.isEmpty)
+                        .help("把全部会话各导成一个子目录（Markdown + img/），落在桌面")
+                    Spacer()
                     if s.chatSessions.count > 0 {
-                        Text("\(s.chatSessions.count) 个会话")
+                        // 有搜索词时给出「命中/总数」，否则只给总数
+                        Text(s.chatQuery.trimmingCharacters(in: .whitespaces).isEmpty
+                             ? "\(s.chatSessions.count) 个会话"
+                             : "命中 \(s.chatHitCount)/\(s.chatSessions.count) 个会话")
                             .font(.system(size: 11)).foregroundStyle(.secondary)
                     }
-                    Spacer()
+                }
+
+                // 孤儿目录提示条：只在真的存在时出现。
+                // 图片是外置文件，会话记录被删掉后没人指着它们，会一直占着盘。
+                if !s.chatUsage.orphanIDs.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle")
+                            .font(.system(size: 11)).foregroundStyle(T.warn)
+                        Text("\(s.chatUsage.orphanIDs.count) 个图片目录已找不到对应会话，占 \(s.chatUsage.orphanText)")
+                            .font(.system(size: 11)).foregroundStyle(.secondary)
+                        Button("清理") { s.reclaimChatOrphans() }
+                            .buttonStyle(.bordered).controlSize(.small)
+                            .help("移入废纸篓，可从废纸篓恢复")
+                        Spacer()
+                    }
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(T.warn.opacity(0.10)))
                 }
             }
 
@@ -3233,7 +3265,15 @@ struct ChatView: View {
                 s.deletingChat = ""
             }
         } message: {
-            Text("会话文件会从磁盘删除，不能撤销。")
+            Text("会话文件与它的图片会移入废纸篓，可从废纸篓恢复。")
+        }
+        // 孤儿图片目录的回收：和模型那边的无主数据块同一个规矩——
+        // 先给数目与体积，移入废纸篓而不是直接抹掉。
+        .alert("确认回收这些图片目录？", isPresented: $s.confirmReclaimChat) {
+            Button("取消", role: .cancel) { }
+            Button("移入废纸篓", role: .destructive) { s.performReclaimChatOrphans() }
+        } message: {
+            Text("将把 \(s.chatUsage.orphanIDs.count) 个找不到对应会话的图片目录（约 \(s.chatUsage.orphanText)）移入废纸篓，可从废纸篓恢复。")
         }
     }
 

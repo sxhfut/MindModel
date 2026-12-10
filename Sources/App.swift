@@ -292,6 +292,11 @@ final class AppState: ObservableObject {
     /// 对话框开关。同样是 AppState 字段而非 @State（无 SwiftUI 宏插件）。
     @Published var renamingChat = false
     @Published var deletingChat = ""
+    /// 会话搜索框的内容。会话多了以后，下拉里靠肉眼翻不现实。
+    @Published var chatQuery = ""
+    /// 会话目录占用（含孤儿图片目录）。后台算，主线程只落一个值。
+    @Published var chatUsage = ChatStorage()
+    @Published var confirmReclaimChat = false
     @Published var chatModel = ""
     @Published var chatInput = ""
     @Published var chatBusy = false
@@ -543,6 +548,14 @@ final class AppState: ObservableObject {
             """),
             ChatMsg(role: "user", text: "第二段再展开一点。"),
         ]
+        // 孤儿提示条 & 搜索命中这两块，只有造出对应状态才截得到。
+        // 只在内存里造，不写盘——真实目录一个字节都不动。
+        chatUsage = ChatStorage(totalBytes: 13_162_400, imageCount: 11,
+                                orphanIDs: ["demo-ghost-a", "demo-ghost-b"],
+                                orphanBytes: 5_871_616)
+        if let q = ProcessInfo.processInfo.environment["MM_DEMO_QUERY"], !q.isEmpty {
+            chatQuery = q
+        }
     }
 
     /// 探测本机是否装了 dsh。没装就把引擎退回内置，避免用户选了跑不起来。
@@ -2681,6 +2694,110 @@ final class AppState: ObservableObject {
                 chatModel = s.model
             }
         }
+        refreshChatUsage()
+    }
+
+    /// 会话搜索：标题模糊匹配。会话攒到十几条之后，下拉里靠肉眼找已经不现实。
+    ///
+    /// 当前会话即使不匹配也钉在首位：选择器的选中值必须在候选列表里，
+    /// 否则会出现「下拉显示 A、选中其实是 B」——实测快照里就是标题不变、计数变了。
+    var filteredChatSessions: [ChatSessionMeta] {
+        let q = chatQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return chatSessions }
+        var hits = chatSessions.filter { $0.title.localizedCaseInsensitiveContains(q) }
+        if let cur = chatSessions.first(where: { $0.id == chatSessionID }),
+           !hits.contains(where: { $0.id == chatSessionID }) {
+            hits.insert(cur, at: 0)
+        }
+        return hits
+    }
+
+    /// 真正的命中数（不含被钉住的当前会话）。计数文案用它，才不会被钉住那条污染。
+    var chatHitCount: Int {
+        let q = chatQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return chatSessions.count }
+        return chatSessions.filter { $0.title.localizedCaseInsensitiveContains(q) }.count
+    }
+
+    /// 统计占用要遍历几百个文件，放后台跑；结果回主线程只写一个值。
+    func refreshChatUsage() {
+        // 截图的造数分支不能被真实统计覆盖掉（否则快照里孤儿提示条一闪就没）
+        if ProcessInfo.processInfo.environment["MM_DEMO_CHAT"] != nil { return }
+        DispatchQueue.global(qos: .utility).async {
+            let u = ChatStore.storageUsage()
+            DispatchQueue.main.async { self.chatUsage = u }
+        }
+    }
+
+    /// 导出当前会话到桌面：一个目录，里面是 `会话.md` + `img/`。
+    func exportCurrentChat() {
+        guard !chatSessionID.isEmpty, let live = ChatStore.load(chatSessionID) else {
+            toast = "当前没有可导出的会话"
+            return
+        }
+        let desktop = NSHomeDirectory() + "/Desktop"
+        let name = "MindModel会话-\(ChatStore.safeName(live.title))-\(ChatStore.fileStamp.string(from: Date()))"
+        let dir = URL(fileURLWithPath: desktop).appendingPathComponent(name, isDirectory: true)
+        do {
+            let md = try ChatStore.exportMarkdown(live, to: dir)
+            toast = "已导出 \(live.messages.count) 条消息到桌面"
+            NSWorkspace.shared.selectFile(md.path, inFileViewerRootedAtPath: desktop)
+        } catch {
+            toast = "导出失败：\(error.localizedDescription)"
+        }
+    }
+
+    /// 导出全部会话：一个总目录，每个会话一个子目录（md + img/）。
+    /// 放后台跑：几十个会话、几百张图，同步拷会把界面卡住。
+    func exportAllChats() {
+        let list = chatSessions
+        guard !list.isEmpty else {
+            toast = "还没有会话"
+            return
+        }
+        let desktop = NSHomeDirectory() + "/Desktop"
+        let root = URL(fileURLWithPath: desktop).appendingPathComponent(
+            "MindModel全部会话-\(ChatStore.fileStamp.string(from: Date()))", isDirectory: true)
+        busy = "导出 \(list.count) 个会话"
+        DispatchQueue.global(qos: .userInitiated).async {
+            var ok = 0
+            var failed = 0
+            for m in list {
+                guard let s = ChatStore.load(m.id) else { failed += 1; continue }
+                // 子目录名带 id 前缀：两个会话同名时不会互相覆盖
+                let sub = root.appendingPathComponent(
+                    "\(ChatStore.safeName(s.title, limit: 30))-\(s.id.prefix(6))", isDirectory: true)
+                do {
+                    _ = try ChatStore.exportMarkdown(s, to: sub)
+                    ok += 1
+                } catch {
+                    failed += 1
+                }
+            }
+            DispatchQueue.main.async {
+                self.busy = ""
+                self.toast = failed == 0
+                    ? "已导出 \(ok) 个会话到桌面"
+                    : "导出 \(ok) 个，\(failed) 个失败"
+                NSWorkspace.shared.selectFile(root.path, inFileViewerRootedAtPath: desktop)
+            }
+        }
+    }
+
+    /// 回收孤儿图片目录。和模型那边一样：先检查、再弹二次确认，移入废纸篓。
+    func reclaimChatOrphans() {        guard !chatUsage.orphanIDs.isEmpty else {
+            toast = "没有可回收的孤儿目录"
+            return
+        }
+        confirmReclaimChat = true
+    }
+
+    func performReclaimChatOrphans() {
+        let r = ChatStore.reclaimOrphans()
+        refreshChatUsage()
+        toast = r.moved == 0
+            ? "没有可回收的孤儿目录（可能已在废纸篓里）"
+            : "已回收 \(r.moved) 个孤儿目录，约 \(ChatStore.sizeText(r.bytes))，可从废纸篓恢复"
     }
 
     func newChat() {
@@ -2764,6 +2881,8 @@ final class AppState: ObservableObject {
         }
         chatSessions = chatSessions.filter { $0.id != id }
         ChatStore.saveIndex(chatSessions)
+        // 删完立刻重算：图片是外置的，占用变化只有算过才知道
+        refreshChatUsage()
     }
 
     func sendChat() {

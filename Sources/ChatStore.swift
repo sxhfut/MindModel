@@ -56,6 +56,22 @@ struct ChatSession: Codable, Identifiable, Equatable {
     }
 }
 
+/// 会话目录的占用情况。孤儿的定义：`chat/<id>/` 存在、`chat/<id>.json` 不在。
+///
+/// 这种孤儿会真实产生：用户在 Finder 里删掉一个 .json、或者某次 save 写成功而
+/// 目录先建好了、又或者升级中途崩过。图片是外置的，没人指着它们，就一直占着盘。
+struct ChatStorage: Equatable {
+    var totalBytes: Int64 = 0
+    var imageCount: Int = 0
+    var orphanIDs: [String] = []
+    var orphanBytes: Int64 = 0
+
+    var isEmpty: Bool { totalBytes == 0 }
+
+    var totalText: String { ChatStore.sizeText(totalBytes) }
+    var orphanText: String { ChatStore.sizeText(orphanBytes) }
+}
+
 enum ChatStore {
 
     /// 测试用的根目录覆盖。没有它，单元测试会写进真实的会话目录——
@@ -201,10 +217,27 @@ enum ChatStore {
         }
     }
 
-    static func delete(_ id: String) {
-        try? FileManager.default.removeItem(at: fileURL(id))
+    /// 删除会话。默认**移入废纸篓**而不是直接抹掉——同一个应用里不能有两套规矩：
+    /// 无主数据块回收是可恢复的，删会话却永久销毁，明显不一致。
+    /// `mover` 可注入，测试里换成直接删除，免得往用户的废纸篓塞假数据。
+    static func delete(_ id: String, using mover: ((URL) throws -> Void)? = nil) {
+        func drop(_ u: URL) {
+            guard FileManager.default.fileExists(atPath: u.path) else { return }
+            do {
+                if let mover {
+                    try mover(u)
+                } else {
+                    try FileManager.default.trashItem(at: u, resultingItemURL: nil)
+                }
+            } catch {
+                // 废纸篓不可用（外接盘没废纸篓、权限不足）才退回直接删：
+                // 否则用户点了删除、记录还在，比删不掉更让人困惑
+                try? FileManager.default.removeItem(at: u)
+            }
+        }
+        drop(fileURL(id))
         // 图片目录跟着会话走，否则删了会话、图还躺在盘上没人回收
-        try? FileManager.default.removeItem(at: sessionDir(id))
+        drop(sessionDir(id))
     }
 
     /// 首条用户消息裁成标题。空会话给「新会话」——不能给空串，
@@ -234,4 +267,149 @@ enum ChatStore {
         saveIndex(out)
         return out
     }
+
+    // MARK: 占用与孤儿
+
+    static func sizeText(_ bytes: Int64) -> String {
+        let mb = Double(bytes) / 1_048_576
+        if mb >= 1024 { return String(format: "%.1f GB", mb / 1024) }
+        if mb >= 1 { return String(format: "%.1f MB", mb) }
+        return "\(max(0, bytes / 1024)) KB"
+    }
+
+    /// 目录本身不计入（只算普通文件），符号链接不跟随——避免统计时把别处的大文件算进来。
+    static func dirSize(_ dir: URL) -> (bytes: Int64, files: Int) {
+        let fm = FileManager.default
+        guard let en = fm.enumerator(at: dir, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+                                     options: [.skipsHiddenFiles]) else { return (0, 0) }
+        var bytes: Int64 = 0
+        var count = 0
+        for case let u as URL in en {
+            let v = try? u.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+            guard v?.isRegularFile == true else { continue }
+            bytes += Int64(v?.fileSize ?? 0)
+            count += 1
+        }
+        return (bytes, count)
+    }
+
+    /// 统计整棵 chat 目录。会话多了要遍历几百个文件，调用方应放到后台队列。
+    static func storageUsage() -> ChatStorage {
+        let fm = FileManager.default
+        var out = ChatStorage()
+        guard let names = try? fm.contentsOfDirectory(atPath: root().path) else { return out }
+        let sessionIDs = Set(names.filter { $0.hasSuffix(".json") && $0 != "index.json" }
+                                 .map { String($0.dropLast(5)) })
+        for n in names {
+            let u = root().appendingPathComponent(n)
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: u.path, isDirectory: &isDir) else { continue }
+            if isDir.boolValue {
+                let (bytes, files) = dirSize(u)
+                out.totalBytes += bytes
+                out.imageCount += files
+                // `<id>/` 对应的会话文件不在 = 孤儿
+                if !sessionIDs.contains(n) {
+                    out.orphanIDs.append(n)
+                    out.orphanBytes += bytes
+                }
+            } else {
+                out.totalBytes += Int64((try? fm.attributesOfItem(atPath: u.path)[.size] as? Int) ?? 0)
+            }
+        }
+        out.orphanIDs.sort()
+        return out
+    }
+
+    /// 回收孤儿目录。默认移入废纸篓（可恢复），这也是应用里所有破坏性操作的既有规矩。
+    /// `mover` 可注入：测试里换成直接删除，免得住户的废纸篓被测试塞满假数据。
+    @discardableResult
+    static func reclaimOrphans(using mover: ((URL) throws -> Void)? = nil) -> (moved: Int, bytes: Int64) {
+        let usage = storageUsage()
+        var moved = 0
+        var freed: Int64 = 0
+        for id in usage.orphanIDs {
+            let u = sessionDir(id)
+            guard (try? FileManager.default.contentsOfDirectory(atPath: u.path)) != nil else { continue }
+            let (bytes, _) = dirSize(u)
+            do {
+                if let mover {
+                    try mover(u)
+                } else {
+                    try FileManager.default.trashItem(at: u, resultingItemURL: nil)
+                }
+                moved += 1
+                freed += bytes
+            } catch {
+                // 单个失败不影响其它：绝不退回 removeItem 直接抹掉
+                continue
+            }
+        }
+        return (moved, freed)
+    }
+
+    // MARK: 导出
+
+    /// 导出一个会话为「Markdown + 图片目录」。纯 Foundation，能独立测。
+    ///
+    /// 为什么不塞成一个文件：图片已经是盘上的文件了，编回 base64 只会让 markdown
+    /// 变成一堆无法阅读的字符。md 里用相对路径引用 `img/`，整个目录拷走就能看。
+    @discardableResult
+    static func exportMarkdown(_ s: ChatSession, to dir: URL) throws -> URL {
+        let fm = FileManager.default
+        let imgDir = dir.appendingPathComponent("img", isDirectory: true)
+        try fm.createDirectory(at: imgDir, withIntermediateDirectories: true)
+
+        var md = "# \(s.title)\n\n"
+        md += "- 会话 id：`\(s.id)`\n"
+        md += "- 模型：`\(s.model)`\n"
+        md += "- 创建：\(stamp.string(from: s.createdAt))\n"
+        md += "- 最后更新：\(stamp.string(from: s.updatedAt))\n"
+        md += "- 消息数：\(s.messages.count)\n\n---\n\n"
+
+        for m in s.messages {
+            let who = m.role == "user" ? "我" : (m.role == "assistant" ? "助手" : m.role)
+            md += "## \(who)\n\n"
+            for (i, ref) in m.images.enumerated() {
+                guard let data = imageData(sessionID: s.id, ref: ref) else { continue }
+                let ext = isFileRef(ref) ? ((ref as NSString).pathExtension.isEmpty
+                                            ? "png" : (ref as NSString).pathExtension) : "png"
+                let name = "\(m.id.uuidString.lowercased())-\(i).\(ext)"
+                try? data.write(to: imgDir.appendingPathComponent(name), options: .atomic)
+                md += "![图 \(i + 1)](img/\(name))\n\n"
+            }
+            if !m.text.isEmpty { md += m.text + "\n\n" }
+        }
+        md += "---\n\n> 由 MindModel 导出，图片按顺序放在同目录 `img/` 下。\n"
+
+        let file = dir.appendingPathComponent("会话.md")
+        try md.write(to: file, atomically: true, encoding: .utf8)
+        return file
+    }
+
+    /// 导出目录名里不能带路径分隔符与冒号，标题里什么都可能有。
+    static func safeName(_ raw: String, limit: Int = 40) -> String {
+        let bad = CharacterSet(charactersIn: "/\\:*?\"<>|\n\r\t")
+        // 非法字符换成空格，再把连续空格收成一个：`周报: 改/三段` 否则会变成
+        // `周报  改 三段`，两个空格看着像手滑
+        let cleaned = raw.components(separatedBy: bad).joined(separator: " ")
+            .split(whereSeparator: { $0 == " " || $0 == "\t" })
+            .joined(separator: " ")
+        let one = cleaned.isEmpty ? "会话" : cleaned
+        return one.count > limit ? String(one.prefix(limit)) : one
+    }
+
+    static let stamp: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd HH:mm"
+        return f
+    }()
+
+    /// 文件名用的戳：**不能带冒号**。`HH:mm` 里的 ":" 在 APFS 上虽然写得进去，
+    /// Finder 会把它显示成 "/"，用户看到的是一个像路径的目录名。
+    static let fileStamp: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyyMMdd-HHmm"
+        return f
+    }()
 }

@@ -117,7 +117,7 @@ do {
     ChatStore.save(s)
     let dir = ChatStore.imageDir(id)
     ok(FileManager.default.fileExists(atPath: dir.path), "图片落在 chat/<id>/img/ 下")
-    ChatStore.delete(id)
+    ChatStore.delete(id) { try FileManager.default.removeItem(at: $0) }
     ok(!FileManager.default.fileExists(atPath: dir.path), "删会话时图片目录一并删除")
     ok(!FileManager.default.fileExists(atPath: ChatStore.sessionDir(id).path), "会话目录整棵删掉")
 }
@@ -184,11 +184,11 @@ do {
 print("\n== 删除 ==")
 do {
     eq(ChatStore.load("sess-roundtrip") != nil, true, "删除前可读")
-    ChatStore.delete("sess-roundtrip")
+    ChatStore.delete("sess-roundtrip") { try FileManager.default.removeItem(at: $0) }
     eq(ChatStore.load("sess-roundtrip"), nil, "删除后读不到")
     ok(!FileManager.default.fileExists(atPath: tmp.appendingPathComponent("sess-roundtrip.json").path),
        "磁盘文件确实没了")
-    ChatStore.delete("不存在的 id")
+    ChatStore.delete("不存在的 id") { try FileManager.default.removeItem(at: $0) }
     pass += 1
     print("  ok   删不存在的会话不崩")
 }
@@ -198,6 +198,104 @@ do {
     let bad = tmp.appendingPathComponent("broken.json")
     try? "{\"id\":\"broken\", 这不是 JSON".write(to: bad, atomically: true, encoding: .utf8)
     eq(ChatStore.load("broken"), nil, "解析失败返回 nil 而不是崩")
+}
+
+
+print("\n== 占用统计与孤儿回收 ==")
+do {
+    let id = "sess-usage"
+    var png = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+    png.append(Data(repeating: 7, count: 2048))
+    let s = ChatSession(id: id, title: "占一张图",
+                        createdAt: Date(), updatedAt: Date(), model: "m",
+                        messages: [ChatMsg(role: "user", text: "图", images: [png.base64EncodedString()]),
+                                   ChatMsg(role: "assistant", text: "收到")])
+    ChatStore.save(s)
+
+    let before = ChatStore.storageUsage()
+    ok(before.totalBytes > 2048, "总占用把图片算进去了（\(before.totalBytes) 字节）")
+    eq(before.imageCount, 1, "图片计数 = 1")
+    eq(before.orphanIDs, [], "有会话文件的目录不算孤儿")
+
+    // 造一个孤儿：目录在、会话文件没了
+    let ghost = ChatStore.imageDir("ghost-session")
+    try? FileManager.default.createDirectory(at: ghost, withIntermediateDirectories: true)
+    try? Data(repeating: 0, count: 1024).write(to: ghost.appendingPathComponent("a.png"))
+
+    let withGhost = ChatStore.storageUsage()
+    eq(withGhost.orphanIDs, ["ghost-session"], "没有会话文件的目录被认成孤儿")
+    ok(withGhost.orphanBytes >= 1024, "孤儿字节数被算出来（\(withGhost.orphanBytes)）")
+
+    // 注入删除器：测试不该往用户的废纸篓里塞东西
+    let res = ChatStore.reclaimOrphans { try FileManager.default.removeItem(at: $0) }
+    eq(res.moved, 1, "回收了 1 个孤儿目录")
+    ok(res.bytes >= 1024, "回收字节数对得上")
+    ok(!FileManager.default.fileExists(atPath: ChatStore.sessionDir("ghost-session").path),
+       "孤儿目录确实不见了")
+    eq(ChatStore.load(id) != nil, true, "有会话的那个不受影响")
+    eq(ChatStore.reclaimOrphans { try FileManager.default.removeItem(at: $0) }.moved, 0,
+       "再回收一次是 0（幂等，不会误删）")
+}
+
+print("\n== 导出 ==")
+do {
+    let id = "sess-export"
+    var png = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+    png.append(Data(repeating: 9, count: 512))
+    let s = ChatSession(id: id, title: "周报: 改/三段",
+                        createdAt: Date(), updatedAt: Date(), model: "qwen4-35b",
+                        messages: [ChatMsg(role: "user", text: "看这张图", images: [png.base64EncodedString()]),
+                                   ChatMsg(role: "assistant", text: "这是操场。")])
+    ChatStore.save(s)
+    guard let live = ChatStore.load(id) else { print("  FAIL 读不回"); exit(1) }
+
+    let out = tmp.appendingPathComponent("导出目录")
+    let mdURL = try ChatStore.exportMarkdown(live, to: out)
+    let md = (try? String(contentsOf: mdURL, encoding: .utf8)) ?? ""
+    ok(md.contains("# 周报: 改/三段"), "标题进 markdown")
+    ok(md.contains("## 我") && md.contains("## 助手"), "两轮都导了，角色用中文")
+    ok(md.contains("看这张图") && md.contains("这是操场。"), "正文都在")
+    ok(md.contains("![图 1](img/"), "图片用相对路径引用")
+
+    let imgDir = out.appendingPathComponent("img")
+    let imgs = (try? FileManager.default.contentsOfDirectory(atPath: imgDir.path)) ?? []
+    eq(imgs.count, 1, "图片被复制到 img/")
+    if let only = imgs.first {
+        let back = try? Data(contentsOf: imgDir.appendingPathComponent(only))
+        eq(back, png, "复制出来的图片与原始逐字节一致")
+    }
+
+    // 裸 base64（老会话）也要能导出
+    let old = ChatSession(id: "sess-old", title: "老会话", createdAt: Date(), updatedAt: Date(),
+                          model: "m", messages: [ChatMsg(role: "user", text: "hi",
+                                                         images: [png.base64EncodedString()])])
+    ChatStore.save(old)
+    if let liveOld = ChatStore.load("sess-old") {
+        let out2 = tmp.appendingPathComponent("导出老会话")
+        _ = try ChatStore.exportMarkdown(liveOld, to: out2)
+        let imgs2 = (try? FileManager.default.contentsOfDirectory(
+            atPath: out2.appendingPathComponent("img").path)) ?? []
+        eq(imgs2.count, 1, "外置之后的会话导出同样带图")
+    }
+
+    // 文件名清洗
+    eq(ChatStore.safeName("周报: 改/三段"), "周报 改 三段",
+       "非法字符被换成空格，连续空格收成一个")
+    ok(!ChatStore.safeName("a/b").contains("/"), "路径分隔符不会进目录名")
+    eq(ChatStore.safeName("   "), "会话", "全空白给兜底名")
+    // 导出目录名不能带冒号：Finder 会把 ":" 显示成 "/"，看着像路径
+    ok(!ChatStore.fileStamp.string(from: Date()).contains(":"), "文件名戳不含冒号")
+    ok(ChatStore.fileStamp.string(from: Date()).range(of: #"^\d{8}-\d{4}$"#, options: .regularExpression) != nil,
+       "文件名戳形如 20261210-1500")
+
+}
+
+print("\n== 大小文案 ==")
+do {
+    eq(ChatStore.sizeText(0), "0 KB", "0 字节")
+    ok(ChatStore.sizeText(2048).contains("KB"), "KB 档")
+    ok(ChatStore.sizeText(5 * 1_048_576).contains("MB"), "MB 档")
+    ok(ChatStore.sizeText(3 * 1_073_741_824).contains("GB"), "GB 档")
 }
 
 print("\n===== \(pass) 通过 / \(fail) 失败 =====")
