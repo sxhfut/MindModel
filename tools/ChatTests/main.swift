@@ -42,7 +42,13 @@ do {
 print("\n== 保存与读取往返 ==")
 do {
     let id = "sess-roundtrip"
-    let msgs = [ChatMsg(role: "user", text: "看看这张图", images: ["iVBORw0KGgoAAAANSUhEUg=="]),
+    // 真 PNG 头 + 一点内容：外置之后要能读回**同样的字节**
+    var pngBytes = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+    // 4 KB：小到测试够快，大到 base64 的膨胀（×1.33）明显压过 JSON 的元信息开销，
+    // 「JSON 不含图片本体」这条断言才有意义。200 字节时 JSON 开销反而更大。
+    pngBytes.append(Data(repeating: 0x5A, count: 4096))
+    let b64 = pngBytes.base64EncodedString()
+    let msgs = [ChatMsg(role: "user", text: "看看这张图", images: [b64]),
                 ChatMsg(role: "assistant", text: "这是一只猫。")]
     let s = ChatSession(id: id, title: "看看这张图", createdAt: Date(timeIntervalSince1970: 1_800_000_000),
                         updatedAt: Date(timeIntervalSince1970: 1_800_000_100), model: "qwen4-35b", messages: msgs)
@@ -53,11 +59,67 @@ do {
     }
     eq(back.messages.count, 2, "消息条数保住")
     eq(back.messages[0].text, "看看这张图", "文本保住")
-    eq(back.messages[0].images.first, "iVBORw0KGgoAAAANSUhEUg==", "base64 图片保住（漏编就是这里）")
     eq(back.messages[0].id, msgs[0].id, "消息 UUID 稳定（ForEach 不会把整列重建）")
     eq(back.model, "qwen4-35b", "模型名保住")
     eq(back.title, "看看这张图", "标题保住")
     eq(back.createdAt.timeIntervalSince1970, 1_800_000_000, "创建时间保住")
+
+    // 图片不再以 base64 存在 JSON 里，而是换成文件引用
+    let ref = back.messages[0].images.first ?? ""
+    ok(ChatStore.isFileRef(ref), "落盘后图片变成 file: 引用，不再是大段 base64")
+    ok(!ref.isEmpty && ref.hasPrefix("file:img/"), "引用形如 file:img/<name>.png")
+    eq(ChatStore.imageData(sessionID: id, ref: ref), pngBytes, "按引用读回的字节与原始一致")
+    eq(ChatStore.imageBase64(sessionID: id, ref: ref), b64, "发给模型时能还原成 base64")
+
+    // JSON 本体必须变小：这张图 base64 有 280 字节左右，JSON 不该把图算进去
+    let jsonSize = (try? Data(contentsOf: ChatStore.fileURL(id)).count) ?? 0
+    ok(jsonSize < b64.count / 2,
+       "会话 JSON 不含图片本体（\(jsonSize) 字节 vs base64 \(b64.count) 字节）")
+}
+
+print("\n== 图片外置 ==")
+do {
+    let id = "sess-img"
+    var png = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+    png.append(Data(repeating: 1, count: 32))
+    let a = png.base64EncodedString()
+    var png2 = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+    png2.append(Data(repeating: 2, count: 32))
+    let b = png2.base64EncodedString()
+
+    eq(ChatStore.externalizeImage("file:img/x.png", sessionID: id), "file:img/x.png",
+       "已是引用则原样返回（幂等，save 可以无条件调）")
+    eq(ChatStore.externalizeImage("这不是base64!!", sessionID: id), nil, "坏 base64 返回 nil 而不是写出空文件")
+
+    let r1 = ChatStore.externalizeImage(a, sessionID: id) ?? ""
+    let r2 = ChatStore.externalizeImage(b, sessionID: id) ?? ""
+    ok(r1.hasPrefix("file:img/") && r2.hasPrefix("file:img/"), "两张图各得一个引用")
+    ok(r1 != r2, "同名不同图不会互相覆盖")
+    eq(ChatStore.imageData(sessionID: id, ref: r1), png, "第一张读回正确")
+    eq(ChatStore.imageData(sessionID: id, ref: r2), png2, "第二张读回正确")
+    // 同一张图再外置一次会再写一个文件——所以调用方只在落盘前调一遍，
+    // 内存里换成引用后就都是幂等路径
+    ok(ChatStore.imageData(sessionID: id, ref: "file:img/不存在.png") == nil, "引用指向缺文件时返回 nil")
+
+    // 路径穿越：会话文件是外部可改的，不能让它读到会话目录以外
+    ok(ChatStore.imageData(sessionID: id, ref: "file:../../../etc/hosts") == nil, "拒绝 .. 穿越")
+    ok(ChatStore.imageData(sessionID: id, ref: "file:/etc/hosts") == nil, "拒绝绝对路径")
+
+    // 老会话：裸 base64 仍要能读（外置之前落盘的历史不能被弃掉）
+    eq(ChatStore.imageData(sessionID: id, ref: a), png, "老会话的裸 base64 仍可读")
+    eq(ChatStore.imageBase64(sessionID: id, ref: a), a, "裸 base64 直接透传")
+
+    // 删除会话要把图片目录一起带走
+    let msgs = [ChatMsg(role: "user", text: "图", images: [a]),
+                ChatMsg(role: "assistant", text: "收到")]
+    let s = ChatSession(id: id, title: "图", createdAt: Date(), updatedAt: Date(),
+                        model: "m", messages: msgs)
+    ChatStore.save(s)
+    let dir = ChatStore.imageDir(id)
+    ok(FileManager.default.fileExists(atPath: dir.path), "图片落在 chat/<id>/img/ 下")
+    ChatStore.delete(id)
+    ok(!FileManager.default.fileExists(atPath: dir.path), "删会话时图片目录一并删除")
+    ok(!FileManager.default.fileExists(atPath: ChatStore.sessionDir(id).path), "会话目录整棵删掉")
 }
 
 print("\n== 索引 ==")

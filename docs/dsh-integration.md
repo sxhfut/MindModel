@@ -303,7 +303,17 @@ dsh 的产出落在文件系统上，协议里**没有**「这是我做出来的
 PNG / JPEG / GIF / BMP / WEBP / TIFF / HEIC 各认各的头，不匹配就不算交付物。
 扩展名是任意字符串，前 12 字节骗不了人。
 
-注入文案的 6 条断言在 `tools/ImgToolRun/main.swift --selftest`，由 `make-test.sh` 调用。
+**第四轮**（57 秒，`/tmp/dsh-img4`）把占位这一步也压掉了。做法不是再加一条规则，
+而是**把那条规则从列表里挪到命令正下方**，并写清代价：
+
+> **输出文件由这条命令自己创建，不需要预先占位。** 不要先用 write 去建那个 png——
+> 你写进去的是文本，命令跑成功会把它覆盖（白花一步）；万一命令失败，那段文本就会被当成图片交上去。
+
+位置比措辞更重要：藏在第 3 条规则里时它连写两轮，紧贴命令之后立刻不写了。
+第四轮全程只有 **1 次工具调用**（`bash`），没有 write、没有 skill、没有 web_search。
+这条经验可以外推——给 agent 的约束，越靠近它所约束的动作越有效。
+
+注入文案的 7 条断言在 `tools/ImgToolRun/main.swift --selftest`，由 `make-test.sh` 调用。
 放在那里而不是 `tools/DSHTests`，是因为 Agent 层刻意不依赖 `ImageGen.swift`
 （否则 dsh 桥的测试单元要把 SwiftUI 一起拖进来），而文案住在 `ImageGen.swift` 里。
 魔数校验反过来住在 `DSHBridge.swift`，所以它的断言在 `tools/DSHTests`——两边各测各的那一半。

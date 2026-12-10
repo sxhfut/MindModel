@@ -2446,20 +2446,30 @@ final class AppState: ObservableObject {
         if caps.contains("vision") { return .vision }
         if caps.contains("completion") { return .text }
 
-        // 3. 只有完全找不到 manifest 时才用名字猜。
+        // 3. capabilities **没写**时，名字是唯一线索。
+        //    实测（2026-12-10）：Ollama 的 config blob 顶层只有 model_format /
+        //    model_family / architecture / rootfs，**根本没有 capabilities 字段**，
+        //    所以上面那几个 caps 分支在真实机器上几乎从不进入。
+        //    这里只做「向量模型」这一件判断，因为它错得最伤：bge-m3 这种有 manifest、
+        //    caps 为空、又没有投影器的注册，会一路落到第 4 步被当成「纯文本」，
+        //    于是出现在对话页的模型下拉里，选了也不回话。
+        if caps.isEmpty {
+            let embedHints = ["embed", "bge-", "bge:", "nomic-", "-e5", "gte-", "mxbai", "stella"]
+            if embedHints.contains(where: { low.contains($0) }) { return .embed }
+        }
+
+        // 4. 只有完全找不到 manifest 时才用名字猜多模态。
         //    model_family=qwen3vl 只说明架构族，不代表这个注册真的挂了投影器：
         //    mindchan-4b-gguf 的 family 是 qwen3vl 但 manifest 没有 projector 层，
         //    旧逻辑 fam.contains("vl") 会把它误标成多模态。
         if man == nil {
-            let embedHints = ["embed", "bge-", "nomic-", "-e5", "gte-", "mxbai", "stella"]
-            if embedHints.contains(where: { low.contains($0) }) { return .embed }
             let visionHints = ["-vl", "vl-", "vision", "llava", "mllama", "pixtral",
                                "internvl", "minicpm-v", "gemma3", "mmproj", "qwen2.5-omni", "molmo"]
             if visionHints.contains(where: { low.contains($0) }) { return .vision }
             return .unknown
         }
 
-        // 4. 有 manifest、没有投影器层、capabilities 也没写 → 纯文本（能对话是默认假设）
+        // 5. 有 manifest、没有投影器层、capabilities 也没写 → 纯文本（能对话是默认假设）
         return .text
     }
 
@@ -2573,12 +2583,10 @@ final class AppState: ObservableObject {
         }
         return installed.filter { m in
             guard m.engine == "Ollama" else { return false }
-            if let man = manifest(m.name) {
-                if man.capabilities.contains("embedding") && !man.capabilities.contains("completion") {
-                    return false
-                }
-            }
-            return true
+            // 判据必须与标签显示同一口径：原先这里直接读 man.capabilities，而
+            // 实测那个字段在 Ollama 的 config blob 里根本不存在，条件恒为 false ——
+            // 于是「🧮 图标标着向量模型，下拉里照样能选」，选了不回话。
+            return modelKind(m.name) != .embed
         }
     }
 
@@ -2709,19 +2717,33 @@ final class AppState: ObservableObject {
         let id = chatSessionID.isEmpty ? UUID().uuidString.lowercased() : chatSessionID
         chatSessionID = id
         let existing = ChatStore.load(id)
-        let s = ChatSession(id: id,
-                            // 标题一旦生成就固定：用户重命名后不该被首条消息覆盖
-                            title: existing?.title ?? ChatStore.title(from: chat),
-                            createdAt: existing?.createdAt ?? now,
-                            updatedAt: now,
-                            model: chatModel,
-                            messages: chat)
+        let raw = ChatSession(id: id,
+                              // 标题一旦生成就固定：用户重命名后不该被首条消息覆盖
+                              title: existing?.title ?? ChatStore.title(from: chat),
+                              createdAt: existing?.createdAt ?? now,
+                              updatedAt: now,
+                              model: chatModel,
+                              messages: chat)
+        // 图片从 base64 换成文件引用。内存这份也换，否则每轮发送都要把同一张图
+        // 重新编码一遍、每轮 save 都要重写一遍大 JSON。
+        let s = ChatStore.externalized(raw)
         if ChatStore.save(s) {
+            if s.messages.count == chat.count { chat = s.messages }
             chatSessions = ChatStore.upsert(s.meta, into: chatSessions)
             ChatStore.saveIndex(chatSessions)
         } else {
             chatError = "会话保存失败：磁盘不可写"
         }
+    }
+
+    /// 按引用取图片字节（外置文件或老的裸 base64 都认）。
+    func chatImageData(_ ref: String) -> Data? {
+        ChatStore.imageData(sessionID: chatSessionID, ref: ref)
+    }
+
+    /// 发给模型用。外置的图要读回来编成 base64——Ollama 只收 base64。
+    func chatImageBase64(_ ref: String) -> String? {
+        ChatStore.imageBase64(sessionID: chatSessionID, ref: ref)
     }
 
     func renameChat(_ id: String, to title: String) {
@@ -2774,7 +2796,8 @@ final class AppState: ObservableObject {
         let lastUserWithImage = chat.dropLast().lastIndex { $0.role == "user" && !$0.images.isEmpty }
         let snapshot = Array(chat.dropLast())
         for (i, m) in snapshot.enumerated() {
-            let imgs = (lastUserWithImage == i) ? m.images : []
+            // 历史里的图可能是外置引用，发送前要读回 base64
+            let imgs = (lastUserWithImage == i) ? m.images.compactMap { chatImageBase64($0) } : []
             turns.append(ChatTurn(role: m.role, text: m.text, images: imgs))
         }
         let model = chatModel

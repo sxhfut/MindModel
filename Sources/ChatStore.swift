@@ -7,7 +7,14 @@ import Foundation
 // 图片是 base64、消息带 UUID、标题从首条消息裁出来，任何一处漏编都表现为
 // 「重开应用后历史少了半截」，而这种错在界面上看不出来。
 
-/// 一条对话消息。images 是 base64（不带 data: 前缀），Ollama 的 /api/chat 直接收这个格式。
+/// 一条对话消息。images 里存的是**图片引用**，两种形态：
+///
+/// - `file:img/<name>.png` —— 图片本体在 `chat/<会话 id>/img/` 下的文件里
+/// - 裸 base64 —— 老会话（外置之前落盘的）以及刚附加、还没落盘的新图
+///
+/// 为什么不一律 base64：一张 2 MB 的照片编成 base64 是 2.7 MB，几条带图消息就
+/// 把会话文件顶到十几 MB，每次 save 都要整体重编重写一遍。外置之后 JSON 只留几十字节，
+/// 图片按需读、按需删。
 ///
 /// `id` 用 var：要能 Codable 往返。原来是 `let id = UUID()`，落盘后读回来
 /// 每条都得有稳定身份，否则 ForEach 会把整列当成新行重建（列表跳动、滚动位置丢）。
@@ -74,6 +81,68 @@ enum ChatStore {
         root().appendingPathComponent("\(id).json")
     }
 
+    // MARK: 图片外置
+
+    /// 引用的前缀。裸 base64 里不会出现 `file:`（它只含 base64 字母表），
+    /// 所以这一条判据不存在歧义，不需要额外字段区分版本。
+    static let filePrefix = "file:"
+
+    /// `chat/<id>/`
+    static func sessionDir(_ id: String) -> URL {
+        root().appendingPathComponent(id, isDirectory: true)
+    }
+
+    /// `chat/<id>/img/`
+    static func imageDir(_ id: String) -> URL {
+        sessionDir(id).appendingPathComponent("img", isDirectory: true)
+    }
+
+    static func isFileRef(_ s: String) -> Bool { s.hasPrefix(filePrefix) }
+
+    /// 把 base64 写到 `img/` 下，返回 `file:img/<name>.png`。
+    /// 已经外置过的引用原样返回（幂等），所以 `save` 可以无条件调一遍。
+    static func externalizeImage(_ raw: String, sessionID: String) -> String? {
+        if isFileRef(raw) { return raw }
+        guard let data = Data(base64Encoded: raw), !data.isEmpty else { return nil }
+        let dir = imageDir(sessionID)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let name = UUID().uuidString.lowercased() + ".png"
+        guard (try? data.write(to: dir.appendingPathComponent(name), options: .atomic)) != nil else {
+            return nil
+        }
+        return filePrefix + "img/" + name
+    }
+
+    /// 返回**可以直接落盘**的会话：消息里的 base64 全部换成文件引用。
+    /// 单独暴露出来，是因为界面内存里的那份也要跟着换成引用——
+    /// 否则每轮发送都会把同一张图重新编码、重新写一遍。
+    static func externalized(_ s: ChatSession) -> ChatSession {
+        var out = s
+        for i in out.messages.indices {
+            // 解不出来（损坏的 base64）就丢掉，留个读不出来的引用更糟
+            out.messages[i].images = out.messages[i].images.compactMap {
+                externalizeImage($0, sessionID: s.id)
+            }
+        }
+        return out
+    }
+
+    /// 按引用取图片字节。`sessionID` 为空时只能处理裸 base64（会话还没建号）。
+    static func imageData(sessionID: String, ref: String) -> Data? {
+        guard isFileRef(ref) else { return Data(base64Encoded: ref) }
+        let rel = String(ref.dropFirst(filePrefix.count))
+        // 引用是自家写的，但仍不放行 `..`：会话文件是外部可改的
+        guard !rel.contains(".."), !rel.hasPrefix("/") else { return nil }
+        let u = sessionDir(sessionID).appendingPathComponent(rel)
+        return try? Data(contentsOf: u)
+    }
+
+    /// 发给模型时要 base64。图片外置之后，发送路径也得能读懂引用。
+    static func imageBase64(sessionID: String, ref: String) -> String? {
+        guard isFileRef(ref) else { return ref }
+        return imageData(sessionID: sessionID, ref: ref)?.base64EncodedString()
+    }
+
     private static var indexURL: URL { root().appendingPathComponent("index.json") }
 
     private static func encoder() -> JSONEncoder {
@@ -121,7 +190,9 @@ enum ChatStore {
 
     @discardableResult
     static func save(_ s: ChatSession) -> Bool {
-        guard let data = try? encoder().encode(s) else { return false }
+        // 落盘前统一外置：这是唯一的写入口，任何调用方都不会漏掉这一步
+        let out = externalized(s)
+        guard let data = try? encoder().encode(out) else { return false }
         do {
             try data.write(to: fileURL(s.id), options: .atomic)
             return true
@@ -132,6 +203,8 @@ enum ChatStore {
 
     static func delete(_ id: String) {
         try? FileManager.default.removeItem(at: fileURL(id))
+        // 图片目录跟着会话走，否则删了会话、图还躺在盘上没人回收
+        try? FileManager.default.removeItem(at: sessionDir(id))
     }
 
     /// 首条用户消息裁成标题。空会话给「新会话」——不能给空串，

@@ -23,6 +23,9 @@ if args.first == "--selftest" {
     ok(hint.contains("\"/tmp/a b/img\""), "示例命令给路径加引号（漏引号实测 exit 127）")
     ok(hint.contains("image-generation"), "点名禁用云端 image-generation 技能（实测它先跑去调那个）")
     ok(hint.contains("README"), "禁止往输出目录写 README / 日志（实测混进假交付物）")
+    // 占位 png 是它连写两轮的习惯动作。规则从列表里挪到命令正下方、并给出代价，
+    // 是因为列表里的第 3 条压不住它——紧贴命令的位置更有效。
+    ok(hint.contains("不需要预先占位"), "把「别预建占位 png」放在命令正下方，而不是藏在规则列表里")
     ok(hint.contains("curl"), "仍然禁止 curl 下网图")
     ok(hint.contains("-W 512") && hint.contains("--steps 8"), "示例用小图低步数，降低超时风险")
     ok(hint.contains("任务："), "提示末尾留出任务位（否则外部引擎可能把说明当任务）")

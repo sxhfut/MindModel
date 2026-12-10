@@ -3277,8 +3277,8 @@ struct ChatView: View {
             VStack(alignment: .leading, spacing: 5) {
                 if !m.images.isEmpty {
                     HStack(spacing: 5) {
-                        ForEach(Array(m.images.enumerated()), id: \.offset) { _, b64 in
-                            if let img = thumb(b64) {
+                        ForEach(Array(m.images.enumerated()), id: \.offset) { _, ref in
+                            if let img = thumb(ref) {
                                 Image(nsImage: img).resizable().frame(width: 64, height: 64)
                                     .clipShape(RoundedRectangle(cornerRadius: 6))
                             }
@@ -3305,8 +3305,9 @@ struct ChatView: View {
         }
     }
 
-    func thumb(_ b64: String) -> NSImage? {
-        guard let d = Data(base64Encoded: b64) else { return nil }
+    func thumb(_ ref: String) -> NSImage? {
+        // ref 可能是 `file:img/x.png`（已外置），也可能是老会话的裸 base64
+        guard let d = s.chatImageData(ref) else { return nil }
         return NSImage(data: d)
     }
 }
