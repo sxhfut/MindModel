@@ -23,7 +23,7 @@ echo "==> 编译"
 swiftc -O -swift-version 5 \
   -target arm64-apple-macos14.0 \
   Sources/Probe.swift Sources/Catalog.swift Sources/GGUF.swift Sources/Advisor.swift \
-  Sources/Agent.swift Sources/HFSearch.swift Sources/MSDownload.swift Sources/App.swift Sources/Views.swift \
+  Sources/ChatStore.swift Sources/Agent.swift Sources/HFSearch.swift Sources/MSDownload.swift Sources/App.swift Sources/Views.swift \
   Sources/ModelNameDecoder.swift Sources/ModelNameViews.swift Sources/OnlineFit.swift \
   Sources/LabInfo.swift Sources/Report.swift Sources/AboutView.swift \
   Sources/ImageGen.swift Sources/ImageGenView.swift Sources/MaskCanvas.swift \

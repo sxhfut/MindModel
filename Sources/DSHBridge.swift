@@ -318,6 +318,11 @@ enum DSHArtifactScanner {
                 // 归一化之后再判重（放在验真之后：不存在的路径不该挡住后面那条真路径）
                 let real = URL(fileURLWithPath: p).resolvingSymlinksInPath().path
                 guard !seenReal.contains(real) else { continue }
+                // 扩展名说是图、内容不是图：多半是 agent 用 write 造了个占位 png。
+                // 不认它，否则卡片上会出现一张裂图，还让人以为「出好了」。
+                if isImage(URL(fileURLWithPath: p)), !isRealImage(URL(fileURLWithPath: p)) {
+                    continue
+                }
                 seenReal.insert(real)
                 found.append((URL(fileURLWithPath: p), mtime))
             }
@@ -329,6 +334,37 @@ enum DSHArtifactScanner {
     static func isImage(_ url: URL) -> Bool {
         ["png", "jpg", "jpeg", "webp", "gif", "heic", "bmp", "tiff"]
             .contains(url.pathExtension.lowercased())
+    }
+
+    /// 扩展名说是图片、内容却不是。
+    ///
+    /// 实测 dsh 会先 `write` 一个占位文件到目标 png 路径（内容是
+    /// "This is a placeholder. The actual image will be generated…"），
+    /// 真命令跑成功后把它覆盖掉，所以平时看不出来。但真命令失败时，
+    /// 卡片会把一个纯文本当图片展示——缩略图裂开，还会让人以为「图出好了」。
+    /// 扩展名可以是任意字符串，前 12 字节骗不了人。
+    static func isRealImage(_ url: URL) -> Bool {
+        guard let h = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? h.close() }
+        let head = (try? h.read(upToCount: 12)) ?? Data()
+        guard head.count >= 4 else { return false }
+        func byte(_ i: Int) -> UInt8? { i < head.count ? head[head.startIndex + i] : nil }
+        func ascii(_ r: Range<Int>) -> String? {
+            guard head.count >= r.upperBound else { return nil }
+            return String(bytes: head[head.startIndex + r.lowerBound..<head.startIndex + r.upperBound],
+                          encoding: .ascii)
+        }
+        // PNG / JPEG / GIF / BMP / WEBP / TIFF / HEIC
+        if [0x89, 0x50, 0x4E, 0x47].indices.allSatisfy({ byte($0) == [0x89, 0x50, 0x4E, 0x47][$0] }) {
+            return true
+        }
+        if byte(0) == 0xFF, byte(1) == 0xD8, byte(2) == 0xFF { return true }
+        if ascii(0..<4) == "GIF8" { return true }
+        if ascii(0..<2) == "BM" { return true }
+        if ascii(0..<4) == "RIFF", ascii(8..<12) == "WEBP" { return true }
+        if ascii(0..<4) == "II*\u{0}" || ascii(0..<4) == "MM\u{0}*" { return true }
+        if ascii(4..<8) == "ftyp" { return true }
+        return false
     }
 }
 

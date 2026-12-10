@@ -29,6 +29,14 @@ swiftc -O -swift-version 5 \
 "$OUT/backendtests"
 
 echo
+echo "==> 对话会话存储（Sources/ChatStore.swift）"
+swiftc -O -swift-version 5 \
+  -target arm64-apple-macos14.0 \
+  Sources/ChatStore.swift tools/ChatTests/main.swift \
+  -o "$OUT/chattests"
+"$OUT/chattests"
+
+echo
 echo "==> dsh 桥（Sources/DSHBridge.swift）"
 swiftc -O -swift-version 5 \
   -target arm64-apple-macos14.0 \
@@ -52,3 +60,16 @@ swiftc -O -swift-version 5 \
   Sources/Backends.swift Sources/Agent.swift Sources/DSHBridge.swift tools/DSHRun/main.swift \
   -o build/tools/dshrun 2>/dev/null
 echo "    build/tools/dshrun"
+echo
+echo "==> 重建智能体生图执行器验证工具"
+swiftc -O -swift-version 5 \
+  -target arm64-apple-macos14.0 \
+  -framework SwiftUI -framework AppKit \
+  Sources/MaskCanvas.swift Sources/ImageGen.swift Sources/MSDownload.swift Sources/HFSearch.swift \
+  Sources/Agent.swift Sources/Backends.swift tools/ImgToolRun/main.swift \
+  -o build/tools/imagent 2>/dev/null
+echo "    build/tools/imagent"
+
+echo
+echo "==> 生图注入文案（Sources/ImageGen.swift · cliHint）"
+build/tools/imagent --selftest

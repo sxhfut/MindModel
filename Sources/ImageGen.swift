@@ -709,6 +709,66 @@ struct ImgOptions: Equatable {
 
 // MARK: - 生图状态与执行
 
+/// 出图命令行的**唯一**构造点。界面（`ImageGenState.arguments`）与智能体
+/// （`ImgAgentTool`）都走这里。
+///
+/// 为什么必须只有一个：两边各写一份的后果是「界面能出图、智能体出不来」，
+/// 而失败样子只是「工具调用返回错误」，看不出是谁漏了哪个 flag。
+enum ImgArgs {
+
+    /// 按画质档位推出参数。步数规则复用 `Preset.steps(base:)`、族默认复用
+    /// `effectiveDefaults`，不在这里重写数字——重写就会与界面悄悄分叉。
+    static func options(for m: ImgModel, preset: ImageGenState.Preset = .standard) -> ImgOptions {
+        var o = ImgOptions()
+        let d = m.effectiveDefaults
+        o.width = preset.size
+        o.height = preset.size
+        o.steps = m.stepsOverride != nil ? d.steps : preset.steps(base: d.steps)
+        o.cfg = d.cfg
+        o.sampler = d.sampler
+        o.align(multiple: m.family.sizeMultiple)
+        return o
+    }
+
+    static func build(model m: ImgModel, prompt raw: String, options o: ImgOptions,
+                      dir: URL, initImage: URL? = nil, mask: URL? = nil,
+                      strength: Double = 0.75, offloadToCPU: Bool = false) -> [String] {
+        var a: [String] = []
+        for c in m.components {
+            guard let flag = c.role.flag else { continue }
+            a += [flag, ImgRuntime.localURL(c, model: m).path]
+        }
+        if m.runtimeLora != nil {
+            // --lora-model-dir 只给「解析基准目录」，真正加载由提示词里的 <lora:名:权重> 触发
+            a += ["--lora-model-dir", ImgRuntime.modelDir(m).appendingPathComponent("loras").path]
+        }
+        var text = raw.isEmpty ? "a photo of a red apple on a wooden table" : raw
+        if let trig = m.loraTrigger, !text.contains("<lora:") { text += " " + trig }
+        a += ["-p", text]
+        if !o.negative.isEmpty { a += ["-n", o.negative] }
+        if let i = initImage { a += ["-i", i.path] }
+        if let k = mask { a += ["--mask", k.path] }
+        a += ["-W", "\(o.width)", "-H", "\(o.height)"]
+        a += ["--steps", "\(o.steps)"]
+        a += ["--cfg-scale", String(format: "%.2f", o.cfg)]
+        a += ["--sampling-method", o.sampler]
+        if !o.scheduler.isEmpty { a += ["--scheduler", o.scheduler] }
+        if initImage != nil { a += ["--strength", String(format: "%.2f", strength)] }
+        if o.hiresScale > 1 && initImage == nil {
+            a += ["--hires"]
+            a += ["--hires-scale", String(format: "%.2f", o.hiresScale)]
+            a += ["--hires-denoising-strength", String(format: "%.2f", o.hiresStrength)]
+            a += ["--hires-steps", "\(max(8, Int(Double(o.steps) * 0.6)))"]
+        }
+        a += ["-s", "\(o.seed)"]
+        if o.batch > 1 { a += ["-b", "\(o.batch)"] }
+        if offloadToCPU { a += ["--offload-to-cpu"] }
+        let pattern = o.batch > 1 ? "out_%d.png" : "out.png"
+        a += ["-o", dir.appendingPathComponent(pattern).path]
+        return a
+    }
+}
+
 /// 生图页的全部状态。独立成一个 ObservableObject 而不是并回 AppState：
 /// 生成过程里每秒都在刷进度与日志，塞进 AppState 会让整窗口的无关视图跟着重算。
 @MainActor
@@ -725,6 +785,11 @@ final class ImageGenState: ObservableObject {
     func seedDefaultsIfNeeded() {
         guard !defaultsSeeded else { return }
         defaultsSeeded = true
+        // 先恢复上次选的权重，再灌族默认值——顺序反过来会把恢复的值覆盖掉
+        if let saved = UserDefaults.standard.string(forKey: "mm.imggen.model"),
+           ImgCatalog.byID(saved) != nil {
+            selectedID = saved
+        }
         adoptDefaults(for: selected)
         // 启动落在「标准 768」而不是族默认的 1024²/30 步。
         // 理由不是省事，是实测：768²/20 步 dpm++2m 的每单位面积细节指数 0.147，
@@ -758,7 +823,12 @@ final class ImageGenState: ObservableObject {
     }
 
     // 清单与选择
-    @Published var selectedID: String = "moss-base-q4"
+    /// 选中的权重落盘。这不只是"记住上次"：智能体挑模型时也读它
+    /// （`ImgAgentTool.pickModel`），否则 agent 会按清单顺序抓一套，
+    /// 和你手上正在用的那套对不上，出来的图风格莫名其妙。
+    @Published var selectedID: String = "moss-base-q4" {
+        didSet { UserDefaults.standard.set(selectedID, forKey: "mm.imggen.model") }
+    }
     /// 组件 id -> 0..1 下载进度（nil 表示未在下载）
     @Published var dlProgress: [String: Double] = [:]
     @Published var dlLabel: String = ""
@@ -1266,52 +1336,10 @@ final class ImageGenState: ObservableObject {
     /// inpaint / edit 专用模型生效，其余模型传了会直接抛
     /// "sample.guidance.img_cfg is not supported by this model with these inputs"。
     func arguments(model m: ImgModel, to dir: URL, init initImage: URL? = nil, mask: URL? = nil) -> [String]? {
-        var a: [String] = []
-        for c in m.components {
-            guard let flag = c.role.flag else { continue }
-            a += [flag, ImgRuntime.localURL(c, model: m).path]
-        }
-        if m.runtimeLora != nil {
-            // --lora-model-dir 只给「解析基准目录」，真正的加载由提示词里的 <lora:名:权重> 触发，
-            // 两者缺一不生效。这里传目录，触发词由 loraTrigger 注入。
-            a += ["--lora-model-dir", ImgRuntime.modelDir(m).appendingPathComponent("loras").path]
-        }
-        var text = prompt.isEmpty ? "a photo of a red apple on a wooden table" : prompt
-        if let trig = m.loraTrigger, !text.contains("<lora:") { text += " " + trig }
-        a += ["-p", text]
-        if !options.negative.isEmpty { a += ["-n", options.negative] }
-        if let i = initImage { a += ["-i", i.path] }
-        if let k = mask { a += ["--mask", k.path] }
-        a += ["-W", "\(options.width)", "-H", "\(options.height)"]
-        a += ["--steps", "\(options.steps)"]
-        a += ["--cfg-scale", String(format: "%.2f", options.cfg)]
-        a += ["--sampling-method", options.sampler]
-        if !options.scheduler.isEmpty { a += ["--scheduler", options.scheduler] }
-        if initImage != nil {
-            a += ["--strength", String(format: "%.2f", strength)]
-        }
-        // hires 只在纯文生图里给：带 mask 的第二遍采样在源码里有分支，但没实测过，
-        // 不在没验证的情况下把两件事叠在一起。
-        if options.hiresScale > 1 && initImage == nil {
-            // --hires 是独立的开关，只给 --hires-scale 完全不生效（实测输出仍是首轮尺寸、
-            // 日志里只有一个采样阶段）。这一点在 --help 里是分开两行写的，很容易漏。
-            a += ["--hires"]
-            // 目标尺寸给 0，让引擎按 --hires-scale 自己算，避免我这边换算错对齐粒度。
-            a += ["--hires-scale", String(format: "%.2f", options.hiresScale)]
-            a += ["--hires-denoising-strength", String(format: "%.2f", options.hiresStrength)]
-            // 第二遍步数取首轮的六成：细节补齐不需要重跑全程，
-            // 但也不能太少——低强度下步数不足会留下去噪不干净的糊斑。
-            let hi = max(8, Int(Double(options.steps) * 0.6))
-            a += ["--hires-steps", "\(hi)"]
-        }
-        a += ["-s", "\(options.seed)"]
-        if options.batch > 1 { a += ["-b", "\(options.batch)"] }
-        if offloadToCPU { a += ["--offload-to-cpu"] }
-        // 批量时用 %d 占位，sd.cpp 会生成 out1.png / out2.png；单张直接给固定名，
-        // 免得留下 out_%d 这种占位文件名。
-        let pattern = options.batch > 1 ? "out_%d.png" : "out.png"
-        a += ["-o", dir.appendingPathComponent(pattern).path]
-        return a
+        // 实现在 ImgArgs.build（唯一构造点），这里只把当前状态递进去
+        ImgArgs.build(model: m, prompt: prompt, options: options, dir: dir,
+                      initImage: initImage, mask: mask,
+                      strength: strength, offloadToCPU: offloadToCPU)
     }
 
     func generate() {
@@ -2074,5 +2102,204 @@ extension ImageGenState {
             return "sha256 不匹配：本地 \(got!.prefix(12))… 远端 \(want.prefix(12))…"
         }
         return nil
+    }
+}
+
+// MARK: - 智能体用的生图执行器
+
+/// 让智能体能**真的**在本机生图，而不是去 `curl` 一张网图。
+///
+/// 起因是实测：让它「生成一张工大雨天的图」，它调的是
+/// `curl image.pollinations.ai/prompt/...` 再用 PIL 放大到 1920×1080——
+/// 画面是别人家的，还顺带把 home 猜成 `/Users/sxfut` 连试五次写盘失败。
+/// 根因不是模型笨：本机明明有 `sd-cli` 和 5 套权重，agent 手上却没有
+/// 「生图」这个动作，只有 bash。给它一个工具，它才会用它。
+///
+/// 与界面共用 `ImgArgs.build`（唯一构造点），参数默认值走 `Preset.standard`，
+/// 保证「界面能出什么图，它就能出什么图」。
+enum ImgAgentTool {
+
+    /// 解析出来的模型：先看显式 `model`，再看生图页上次选的，最后取第一套齐全的。
+    /// 顺序有意义——用户在界面里选过的那套才是他心里的默认，不该被清单顺序覆盖。
+    static func pickModel(_ explicit: String?) -> ImgModel? {
+        if let id = explicit, !id.isEmpty, let m = ImgCatalog.byID(id) { return m }
+        // 命令行验证用：CLI 进程没有应用的偏好域，读不到 mm.imggen.model，
+        // 没有这个入口就只能靠清单顺序抓一套，测不到"用户选的那套"。
+        if let e = ProcessInfo.processInfo.environment["MM_IMGGEN_MODEL"],
+           let m = ImgCatalog.byID(e) { return m }
+        if let saved = UserDefaults.standard.string(forKey: "mm.imggen.model"),
+           let m = ImgCatalog.byID(saved) { return m }
+        return ImgCatalog.all.first { ImgRuntime.isComplete($0) }
+    }
+
+    static func run(_ a: [String: String]) async -> ToolResult {
+        // 一次出图几分钟起步，绝不能占主线程——`AgentExecutor.execute` 是在
+        // AppState（@MainActor）的任务上下文里被调用的，同步跑会把整个界面冻住。
+        await Task.detached(priority: .userInitiated) { runSync(a) }.value
+    }
+
+    private static func runSync(_ a: [String: String]) -> ToolResult {
+        let name = "generate_image"
+        guard let prompt = a["prompt"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !prompt.isEmpty else {
+            return ToolResult(name: name, ok: false, output: "缺少 prompt 参数（要生成什么）")
+        }
+        guard let bin = ImgRuntime.binaryPath() else {
+            return ToolResult(name: name, ok: false,
+                              output: "本机没有 sd-cli 生图运行时（应用未内置或已被移动），请重新 ./build.sh")
+        }
+        guard let m = pickModel(a["model"]) else {
+            return ToolResult(name: name, ok: false,
+                              output: "清单里没有组件齐全的权重。先到「生图」页下齐一套。")
+        }
+        guard ImgRuntime.isComplete(m) else {
+            let missing = m.components.filter { !ImgRuntime.isReady($0, model: m) }
+            let why = missing.map { $0.localArtifact ? "\($0.role.label)（需本机合并）" : $0.role.label }
+            return ToolResult(name: name, ok: false,
+                              output: "「\(m.title)」还缺 \(missing.count) 个组件：\(why.joined(separator: "、"))。下齐/合并后再试。")
+        }
+
+        var o = ImgArgs.options(for: m)
+        if let v = Int(a["width"] ?? ""), v > 0 { o.width = v }
+        if let v = Int(a["height"] ?? ""), v > 0 { o.height = v }
+        if let v = Int(a["steps"] ?? ""), v > 0 { o.steps = v }
+        o.align(multiple: m.family.sizeMultiple)
+        o.seed = Int(a["seed"] ?? "") ?? 0        // 0 = sd.cpp 自己随机
+        if let neg = a["negative"], !neg.isEmpty { o.negative = neg }
+
+        // 落点：给了 path 就用它的目录（文件名也照用），否则沿用生图页的 runs/ 约定
+        var dir: URL
+        var wanted: URL? = nil
+        if let p = a["path"], !p.isEmpty {
+            let u = URL(fileURLWithPath: (p as NSString).expandingTildeInPath)
+            if u.pathExtension.lowercased() == "png" || u.pathExtension.lowercased() == "jpg" {
+                dir = u.deletingLastPathComponent()
+                wanted = u
+            } else {
+                dir = u
+            }
+        } else {
+            dir = ImgRuntime.modelDir(m)
+                .appendingPathComponent("runs/\(Int(Date().timeIntervalSince1970))-agent", isDirectory: true)
+        }
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        } catch {
+            return ToolResult(name: name, ok: false, output: "建不了输出目录：\(dir.path)")
+        }
+
+        let args = ImgArgs.build(model: m, prompt: prompt, options: o, dir: dir)
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: bin)
+        p.arguments = args
+        var env = ProcessInfo.processInfo.environment
+        env["TMPDIR"] = dir.path
+        p.environment = env
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = pipe
+
+        let t0 = Date()
+        do {
+            try p.run()
+        } catch {
+            return ToolResult(name: name, ok: false, output: "启动 sd-cli 失败：\(error.localizedDescription)")
+        }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        let log = String(decoding: data, as: UTF8.self)
+        let secs = String(format: "%.0f", Date().timeIntervalSince(t0))
+
+        let produced = dir.appendingPathComponent("out.png")
+        guard p.terminationStatus == 0 else {
+            return ToolResult(name: name, ok: false,
+                              output: "sd-cli 退出码 \(p.terminationStatus)（\(secs)s）\n\(tail(log))")
+        }
+        guard FileManager.default.fileExists(atPath: produced.path) else {
+            return ToolResult(name: name, ok: false,
+                              output: "sd-cli 正常退出但没有产物（\(secs)s）\n\(tail(log))")
+        }
+
+        var final = produced
+        if let w = wanted {
+            try? FileManager.default.removeItem(at: w)
+            if (try? FileManager.default.moveItem(at: produced, to: w)) != nil { final = w }
+        }
+        let size = (try? FileManager.default.attributesOfItem(atPath: final.path))?[.size] as? Int64 ?? 0
+        let mb = String(format: "%.0f KB", Double(size) / 1024)
+        return ToolResult(name: name, ok: true, output: """
+        已生成本地图片（\(secs)s，\(o.width)×\(o.height)，\(o.steps) 步，\(mb)，\(m.title)）
+        绝对路径：\(final.path)
+        这是本机 sd-cli 出图，不是网络图片。要在答复里引用就给这个路径。
+        """)
+    }
+
+    /// 给外部智能体（dsh）用的命令行：把模型组件钉成固定参数，剩下一律透传给 sd-cli。
+    ///
+    /// 为什么是脚本而不是让 agent 自己拼完整命令：sd-cli 有 4 个模型参数要带，
+    /// 少一个就是一条看不懂的报错；而 dsh 那边的模型可能连 sd-cli 是什么都不知道。
+    /// 给它一个「能直接用的命令」，比给它一份文档更可靠。
+    ///
+    /// 每次任务前重写一遍：用户在生图页换了权重，脚本要跟着换，不能停留在上次那套。
+    static func installCLI() -> String? {
+        guard let bin = ImgRuntime.binaryPath(), let m = pickModel(nil) else { return nil }
+        guard ImgRuntime.isComplete(m) else { return nil }
+        // 为什么不用 Application Support：那条路径里有空格（"Application Support"），
+        // 实测 dsh 会把示例命令原样重构出来、漏掉引号，于是 bash 报
+        // `bash: /Users/xxx/Library/Application: No such file or directory`（exit 127）。
+        // 与其教模型加引号，不如把路径本身做成不含空格的——这类失败就不存在了。
+        let dir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".mindmodel/bin", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let url = dir.appendingPathComponent("mindmodel-imggen")
+
+        // 一行拼完，不用续行符：脚本里的 "\\\n  " 这种续行在 Swift 字面量里
+        // 的转义极易出错（上一次就直接编不过），而 bash 一行长命令完全合法。
+        var cmd = "exec \"\(bin)\""
+        for c in m.components {
+            guard let flag = c.role.flag else { continue }
+            cmd += " \(flag) \"\(ImgRuntime.localURL(c, model: m).path)\""
+        }
+        cmd += " \"$@\""
+        var body = "#!/bin/bash\n"
+        body += "# 由 MindModel 自动生成，勿手改（每次跑智能体会重写）。\n"
+        body += "# 权重：\(m.title)\n"
+        body += cmd + "\n"
+        guard (try? body.write(to: url, atomically: true, encoding: .utf8)) != nil else { return nil }
+        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+        return url.path
+    }
+
+    /// 注入到外部智能体任务前的一段环境说明。
+    ///
+    /// 措辞必须点名「不要 curl 网图」：实测 dsh 在没有这个工具时会
+    /// `curl image.pollinations.ai` 下网图再 PIL 放大，产出根本不是本机生成的。
+    /// 另外三条也都是实测踩出来的（见 docs/dsh-integration.md §3.7）：
+    /// 漏引号导致 exit 127、先跑去调云端 image-generation 技能、往输出目录写任务日志。
+    static func cliHint(_ path: String) -> String {
+        """
+        【本机工具：生成本地图片】这一段是环境说明，不是任务内容。
+
+        要生成图片时，**直接运行下面这条命令**（只换提示词和输出路径，其余照抄）：
+
+            "\(path)" -p "your prompt in english" -W 512 -H 512 --steps 8 -s 42 -o /绝对路径/out.png
+
+        规则（每条都是实测踩过的，务必遵守）：
+        1. 这就是本机生图，不联网。512×512 / 8 步约 40–60 秒，1024×1024 要几分钟，
+           慢是正常的，等它跑完再下一步。
+        2. 不要用 curl / wget 下载网络图片，不要用 python / PIL 放大或合成图片。
+        3. 不要用 write 工具去"创建"那个 png——写出来的是文本，不是图片。
+        4. 不要搜索网页查这个命令怎么用。上面就是完整用法，没有别的参数。
+        5. 不要调用 image-generation 之类的技能：那是云端 OpenRouter，需要 API key 和
+           余额，不是本机生成。本任务只用上面这条命令。
+        6. 不要往输出目录里写 README、日志、说明、笔记之类的文件。你要交付的只有图片本身。
+        7. 命令会在 stdout 打印产物绝对路径，原样引用它即可。
+
+        任务：
+        """
+    }
+
+    private static func tail(_ s: String, _ n: Int = 600) -> String {
+        s.count > n ? "…" + String(s.suffix(n)) : s
     }
 }

@@ -3,14 +3,6 @@ import Combine
 import AppKit
 import UniformTypeIdentifiers
 
-/// 一条对话消息。images 是 base64（不带 data: 前缀），Ollama 的 /api/chat 直接收这个格式。
-struct ChatMsg: Identifiable, Equatable {
-    let id = UUID()
-    var role: String        // user / assistant / system
-    var text: String
-    var images: [String] = []
-}
-
 /// 输入意图的轻量识别。只用来在界面上提前说明能力边界，不参与请求构造。
 enum ChatIntent {
     /// 用户是不是在要求「画图 / 生成图片」。
@@ -290,6 +282,16 @@ final class AppState: ObservableObject {
 
     // 对话
     @Published var chat: [ChatMsg] = []
+    /// 会话列表（索引）与当前会话 id。空 id = 还没开始的草稿会话。
+    @Published var chatSessions: [ChatSessionMeta] = []
+    @Published var chatSessionID = ""
+    /// 重命名对话框的输入。放这里而不是 @State：swiftc 直编没有 SwiftUI 宏插件，
+    /// `@State` 用不了（试过，报 StateMacro not found）。
+    @Published var chatRenameDraft = ""
+    @Published var chatRenameTarget = ""
+    /// 对话框开关。同样是 AppState 字段而非 @State（无 SwiftUI 宏插件）。
+    @Published var renamingChat = false
+    @Published var deletingChat = ""
     @Published var chatModel = ""
     @Published var chatInput = ""
     @Published var chatBusy = false
@@ -393,6 +395,10 @@ final class AppState: ObservableObject {
         }
         loadBench()
         loadLctx()
+        loadChatSessions()
+        // 截图核对用：MM_DEMO_CHAT=1 塞几条会话，只改内存不写盘——
+        // 写盘的话跑一次截图就在用户真实列表里留下假会话。
+        if ProcessInfo.processInfo.environment["MM_DEMO_CHAT"] != nil { seedChatDemo() }
         loadBackends()
         refreshResumeRecords()
         refreshDownloadHistory()
@@ -410,6 +416,9 @@ final class AppState: ObservableObject {
         // dsh 探测是同步的文件系统扫描（几毫秒），放 init 里可以接受：
         // 界面要靠它决定「DeepSeek Harness」这个选项是否可选。
         probeDSH()
+        // 把本机生图能力交给智能体。不注入的话 generate_image 会返回
+        // 「没有可用运行时」——那是诚实但没用的答复，本机的 sd-cli 明明在。
+        AgentExecutor.imageRunner = { await ImgAgentTool.run($0) }
         // 布局自检：MM_DEMO_DSH=1 塞一组假数据，只用于截图核对面板排版，
         // 不参与真实运行（真实数据全部来自事件流）。
         if ProcessInfo.processInfo.environment["MM_DEMO_DSH"] != nil { seedDSHDemo() }
@@ -504,6 +513,36 @@ final class AppState: ObservableObject {
         return [dir.appendingPathComponent("hfut_rainy_1920x1080.png"),
                 dir.appendingPathComponent("hfut_rainy_original.png"),
                 md].filter { FileManager.default.fileExists(atPath: $0.path) }
+    }
+
+    /// 截图用的会话样例。刻意不调 persistCurrentChat——那是真写盘。
+    private func seedChatDemo() {
+        let now = Date()
+        chatSessions = [
+            ChatSessionMeta(id: "demo-a", title: "周报改成三段式", createdAt: now,
+                            updatedAt: now, messageCount: 6),
+            ChatSessionMeta(id: "demo-b", title: "解释一下 LoRA 合并为什么只能 8 位", createdAt: now,
+                            updatedAt: now.addingTimeInterval(-3600), messageCount: 4),
+            ChatSessionMeta(id: "demo-c", title: "把这段 Python 改成并行", createdAt: now,
+                            updatedAt: now.addingTimeInterval(-86400), messageCount: 8),
+        ]
+        chatSessionID = "demo-a"
+        chat = [
+            ChatMsg(role: "user", text: "帮我把这份周报改成三段式：进度、问题、下步计划。"),
+            ChatMsg(role: "assistant", text: """
+            好的，按三段式重排如下：
+
+            **一、本周进度**
+            完成 MOSS 去审查权重的本机合并，产物 5.63 GB，与清单登记体积逐字节一致。
+
+            **二、遇到的问题**
+            dsh 侧的审批事件只能显示不能回应，协议没有回写通道。
+
+            **三、下步计划**
+            补对话历史持久化，并让智能体用上本机 sd-cli。
+            """),
+            ChatMsg(role: "user", text: "第二段再展开一点。"),
+        ]
     }
 
     /// 探测本机是否装了 dsh。没装就把引擎退回内置，避免用户选了跑不起来。
@@ -2606,8 +2645,103 @@ final class AppState: ObservableObject {
 
     func clearChat() {
         stopChat()
-        chat.removeAll()
+        // 「清空」= 丢掉这段对话，连同列表里那条记录。与旧行为（立即清空消息）一致，
+        // 只是现在连磁盘上的会话文件也一起删——留着空会话只会污染列表。
+        if !chatSessionID.isEmpty {
+            deleteChat(chatSessionID)
+        } else {
+            chat.removeAll()
+        }
         chatError = nil
+    }
+
+    // MARK: 会话持久化
+
+    /// 载入会话索引。索引缺失或损坏时从会话文件重建——
+    /// 索引只是缓存，缓存坏了不能等于历史没了。
+    func loadChatSessions() {
+        var list = ChatStore.loadIndex()
+        if list.isEmpty { list = ChatStore.rebuildIndex() }
+        chatSessions = list
+        // 默认接着上一次的会话打开，而不是空开一个新对话。
+        // 用户重开应用最常见的意图就是"接着说"，不是"从头再来"。
+        if chat.isEmpty, let last = list.first,
+           let s = ChatStore.load(last.id), !s.messages.isEmpty {
+            chatSessionID = s.id
+            chat = s.messages
+            if !s.model.isEmpty, chatModels.contains(where: { $0.name == s.model }) {
+                chatModel = s.model
+            }
+        }
+    }
+
+    func newChat() {
+        stopChat()
+        persistCurrentChat()
+        chatSessionID = ""
+        chat.removeAll()
+        chatInput = ""
+        pendingImages = []
+        chatError = nil
+    }
+
+    func openChat(_ id: String) {
+        guard id != chatSessionID else { return }
+        stopChat()
+        persistCurrentChat()
+        guard let s = ChatStore.load(id) else {
+            chatError = "这个会话读不出来（文件可能已损坏或已被删除）"
+            loadChatSessions()
+            return
+        }
+        chatSessionID = id
+        chat = s.messages
+        if !s.model.isEmpty, chatModels.contains(where: { $0.name == s.model }) {
+            chatModel = s.model
+        }
+        chatError = nil
+    }
+
+    /// 落盘当前会话。没有用户消息就不写——点一次「新建」不该在磁盘上留空文件。
+    func persistCurrentChat() {
+        guard chat.contains(where: { $0.role == "user" }) else { return }
+        let now = Date()
+        let id = chatSessionID.isEmpty ? UUID().uuidString.lowercased() : chatSessionID
+        chatSessionID = id
+        let existing = ChatStore.load(id)
+        let s = ChatSession(id: id,
+                            // 标题一旦生成就固定：用户重命名后不该被首条消息覆盖
+                            title: existing?.title ?? ChatStore.title(from: chat),
+                            createdAt: existing?.createdAt ?? now,
+                            updatedAt: now,
+                            model: chatModel,
+                            messages: chat)
+        if ChatStore.save(s) {
+            chatSessions = ChatStore.upsert(s.meta, into: chatSessions)
+            ChatStore.saveIndex(chatSessions)
+        } else {
+            chatError = "会话保存失败：磁盘不可写"
+        }
+    }
+
+    func renameChat(_ id: String, to title: String) {
+        let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty, var s = ChatStore.load(id) else { return }
+        s.title = t
+        s.updatedAt = Date()
+        guard ChatStore.save(s) else { return }
+        chatSessions = ChatStore.upsert(s.meta, into: chatSessions)
+        ChatStore.saveIndex(chatSessions)
+    }
+
+    func deleteChat(_ id: String) {
+        ChatStore.delete(id)
+        if chatSessionID == id {
+            chatSessionID = ""
+            chat.removeAll()
+        }
+        chatSessions = chatSessions.filter { $0.id != id }
+        ChatStore.saveIndex(chatSessions)
     }
 
     func sendChat() {
@@ -2691,6 +2825,8 @@ final class AppState: ObservableObject {
                 }
             }
             self.chatBusy = false
+            // 每轮结束就落盘：等到退出应用再存，崩溃/强杀就丢整段对话。
+            self.persistCurrentChat()
         }
     }
 
@@ -2780,7 +2916,16 @@ final class AppState: ObservableObject {
         let sessionId = "mm-" + UUID().uuidString.lowercased()
         dshMainSession = sessionId
 
-        client.run(task: task, sessionId: sessionId) { [weak self] u in
+        // 把本机生图能力交给 dsh：写一个钉好权重的命令，并在任务前说明怎么用。
+        // 不这么做时，实测它会去 curl 网图再 PIL 放大——产出的不是本机生成的图。
+        var dispatched = task
+        if let cli = ImgAgentTool.installCLI() {
+            dispatched = ImgAgentTool.cliHint(cli) + task
+            agentSteps.append(AgentStep(kind: .thought, title: "生图命令已就位",
+                                        detail: "需要图片时它会用 \(cli)，而不是去下网图。"))
+        }
+
+        client.run(task: dispatched, sessionId: sessionId) { [weak self] u in
             DispatchQueue.main.async {
                 guard let self else { return }
                 switch u {
@@ -2859,6 +3004,8 @@ final class AppState: ObservableObject {
                 4. 最终答复要直接回答用户，说清楚你做了什么、结论是什么。
                 5. 不要编造文件内容或命令输出；拿不到的信息就直说拿不到。
                 6. 一次最多调用一个工具，等结果回来再决定下一步。
+                7. 要生成图片时必须调用 generate_image，绝不要用 run_command 去 curl 下载网络图片，
+                   也不要用 Python 去放大/合成图片冒充生成结果。generate_image 会跑几分钟，这是正常的。
                 """],
                 ["role": "user", "content": task],
             ]
@@ -2900,7 +3047,10 @@ final class AppState: ObservableObject {
                 for call in r.calls {
                     if Task.isCancelled { break }
                     // 写文件/命令需要确认；纯读直接执行
-                    let risky = (call.name == "write_file" || call.name == "run_command")
+                    // 生图也算「有副作用」：它会占满 GPU 数分钟并写盘，
+                    // 值得先问一句。但它不是危险操作，被拒后模型可以改用其它路子。
+                    let risky = (call.name == "write_file" || call.name == "run_command"
+                                 || call.name == "generate_image")
                     if risky && !self.agentAllowWrite {
                         let approved = await self.confirmTool(call)
                         if !approved {
@@ -2912,7 +3062,7 @@ final class AppState: ObservableObject {
                             continue
                         }
                     }
-                    let res = AgentExecutor.execute(call)
+                    let res = await AgentExecutor.execute(call)
                     self.agentSteps.append(AgentStep(
                         kind: res.ok ? .tool : .result,
                         title: call.name,

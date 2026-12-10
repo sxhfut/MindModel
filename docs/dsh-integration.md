@@ -262,6 +262,52 @@ dsh 的产出落在文件系统上，协议里**没有**「这是我做出来的
 这一层单独抽出来放进 `DSHBridge.swift`，就是为了能测：
 「一行摘要退化成一个 `{`」在界面上看着像「参数没传进来」，很难靠眼睛归因。
 
+### 3.7 让外部引擎用上本机生图
+
+内置引擎有 `generate_image` 工具（`AgentExecutor.imageRunner` 注入点），但 dsh 是外部
+进程，拿不到 App 里的任何类型。能给它只有两样东西：**一个可执行脚本**和**一段文字**。
+
+做法：`ImgAgentTool.installCLI()` 在 `~/.mindmodel/bin/mindmodel-imggen` 生成一个
+`exec sd-cli --diffusion-model … --llm … --vae … --tokenizer … "$@"` 的启动器，
+每次跑智能体前重写（权重换了就跟着换）；再由 `cliHint(path)` 把用法与禁令拼到任务前面。
+
+**这段提示不是一次写对的，三轮实测各暴露一个缺陷：**
+
+| 轮次 | 现象 | 根因 | 修法 |
+|---|---|---|---|
+| 1 | 10 分钟无图，反复调 `web_search`（401），在目标路径写了个 124 字节文本 | 提示只说「有本机生图」，没给命令形状；模型于是去搜、去 `write` 一个 png | 给出**完整命令**，并点名三条禁令：不 curl、不用 `write` 造 png、不搜网页 |
+| 2 | 真出图了（512²、616 KB、`PNG image data`），但先报 `bash: /Users/xxx/Library/Application: No such file or directory`（exit 127） | 启动器落在 `~/Library/Application Support/…`，**路径含空格**；模型重构命令时漏引号 | 落点改到 `~/.mindmodel/bin/`（无空格）；示例命令仍加引号，双保险 |
+| 2 | 第 1 步先调了 `skill(image-generation)` | 那是用户自己装在 `~/.dsh/skills` 的**云端** OpenRouter 技能，与本机生图无关 | 提示第 5 条点名「不要调用 image-generation 之类的技能」 |
+| 2 | 交付物卡片里多出一个 `README.md` | 模型把报错过程写成任务日志落在输出目录 | 提示第 6 条「只交付图片本身，不写 README / 日志 / 笔记」 |
+
+第 2 轮的成功路径（真实日志，可复现）：
+
+```
+[工具] 调用 bash  {...mindmodel-imggen -p "a rainy day university library entrance…" \
+                    -W 512 -H 512 --steps 8 -s 42 -o /tmp/dsh-img2/lib.png}
+[结果] exit 127（路径空格）
+[工具] 调用 bash  {…从 README.md 里读到正确解法，加 \"Application\\ Support\" 重跑}
+[结果] sd-cli: MOSS-Image / 8 steps / euler → 输出 lib.png
+[答复] 图像已成功生成，保存路径为 /tmp/dsh-img2/lib.png
+耗时 95.9s · 交付物 2 个（lib.png + 误写的 README.md）
+```
+
+值得记的一点：**它自己从 127 里爬出来了**——写日志、读日志、改命令重跑。这说明 dsh 的
+循环是可靠的，问题全在「给它的第一段话有多具体」。所以修法是加具体度，不是加代码。
+
+**加完规则后的第三轮**（41 秒，`/tmp/dsh-img3`）：真 PNG 512²、**交付物 1 个**、没碰云端技能、
+目录里没有 README。但日志里仍有一次 `write`——它先把占位文本写到目标 png 路径，
+真命令跑成功后再覆盖掉。这属于「赔了一步、没造成后果」，却暴露一个真风险：
+**真命令失败时，那个占位文件会顶着 `.png` 后缀出现在交付物卡片里**，缩略图裂开，
+还让人以为图已经出好了。所以扫描器补了一道魔数校验：`isRealImage()` 读前 12 字节，
+PNG / JPEG / GIF / BMP / WEBP / TIFF / HEIC 各认各的头，不匹配就不算交付物。
+扩展名是任意字符串，前 12 字节骗不了人。
+
+注入文案的 6 条断言在 `tools/ImgToolRun/main.swift --selftest`，由 `make-test.sh` 调用。
+放在那里而不是 `tools/DSHTests`，是因为 Agent 层刻意不依赖 `ImageGen.swift`
+（否则 dsh 桥的测试单元要把 SwiftUI 一起拖进来），而文案住在 `ImageGen.swift` 里。
+魔数校验反过来住在 `DSHBridge.swift`，所以它的断言在 `tools/DSHTests`——两边各测各的那一半。
+
 ## 四、怎么用
 
 ### 4.1 前提

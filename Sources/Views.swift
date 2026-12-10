@@ -3026,6 +3026,48 @@ struct ChatView: View {
                     Button("清空") { s.clearChat() }
                         .buttonStyle(.bordered).controlSize(.small)
                         .disabled(s.chat.isEmpty)
+                        .help("丢弃当前会话（消息与列表里的这条记录一起删）")
+                }
+
+                // 会话行。放在第二行而不是塞进上面那排：上面已经是后端/模型/上下文三条
+                // 选择器，再加一条会挤到折行；而会话是"翻旧的"低频动作，独立一行更清楚。
+                HStack(spacing: 8) {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                    if s.snapshot {
+                        Text(currentChatTitle).font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 230, alignment: .leading)
+                    } else {
+                        Picker("", selection: chatPickBinding) {
+                            Text("新会话").tag("")
+                            ForEach(s.chatSessions) { m in
+                                Text(m.title).tag(m.id)
+                            }
+                        }
+                        .labelsHidden().frame(width: 230).controlSize(.small)
+                        .help("切换会话。历史存在 ~/Library/Application Support/MindModel/chat")
+                    }
+                    Button("新建") { s.newChat() }
+                        .buttonStyle(.bordered).controlSize(.small)
+                    Button("重命名") {
+                        s.chatRenameTarget = s.chatSessionID
+                        s.chatRenameDraft = currentChatTitle
+                        s.renamingChat = true
+                    }
+                    .buttonStyle(.bordered).controlSize(.small)
+                    .disabled(s.chatSessionID.isEmpty)
+                    Button("删除") {
+                        s.deletingChat = s.chatSessionID
+                    }
+                    .buttonStyle(.bordered).controlSize(.small)
+                    .tint(T.bad)
+                    .disabled(s.chatSessionID.isEmpty)
+                    if s.chatSessions.count > 0 {
+                        Text("\(s.chatSessions.count) 个会话")
+                            .font(.system(size: 11)).foregroundStyle(.secondary)
+                    }
+                    Spacer()
                 }
             }
 
@@ -3040,6 +3082,12 @@ struct ChatView: View {
                 }
             } else if s.chat.isEmpty {
                 Card { hint }
+            } else if s.snapshot {
+                // ScrollView 在 ImageRenderer 里不出内容，截图核对时消息区会整块空白。
+                // 快照走这个分支：直接铺最近几条，行为确定。
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(Array(s.chat.suffix(4))) { m in bubble(m) }
+                }
             } else {
                 ScrollViewReader { proxy in
                     ScrollView {
@@ -3171,6 +3219,45 @@ struct ChatView: View {
             if s.disk.scannedAt == nil { s.scanDisk() }
             if s.chatModel.isEmpty { s.chatModel = s.chatModels.first?.name ?? "" }
         }
+        .alert("重命名会话", isPresented: $s.renamingChat) {
+            TextField("会话名", text: $s.chatRenameDraft)
+            Button("取消", role: .cancel) {}
+            Button("保存") { s.renameChat(s.chatRenameTarget, to: s.chatRenameDraft) }
+        } message: {
+            Text("只改显示名，消息内容不受影响。")
+        }
+        .alert("删除这个会话？", isPresented: deletingBinding) {
+            Button("取消", role: .cancel) { s.deletingChat = "" }
+            Button("删除", role: .destructive) {
+                if !s.deletingChat.isEmpty { s.deleteChat(s.deletingChat) }
+                s.deletingChat = ""
+            }
+        } message: {
+            Text("会话文件会从磁盘删除，不能撤销。")
+        }
+    }
+
+    /// 会话标题：当前会话从索引里取，草稿态回落到「新会话」。
+    private var currentChatTitle: String {
+        s.chatSessions.first { $0.id == s.chatSessionID }?.title ?? "新会话"
+    }
+
+    /// 空 id 表示草稿会话，选中它就是「新建」，不能走 openChat（那里会去读文件）。
+    private var chatPickBinding: Binding<String> {
+        Binding(
+            get: { s.chatSessionID },
+            set: { v in
+                if v.isEmpty { s.newChat() } else { s.openChat(v) }
+            }
+        )
+    }
+
+    private var deletingBinding: Binding<Bool> {
+        Binding(
+            get: { !s.deletingChat.isEmpty },
+            // set 只在系统关闭弹窗时触发；按钮里已各自处理，不能在这里删
+            set: { _ in }
+        )
     }
 
     var hint: some View {

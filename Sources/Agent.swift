@@ -90,6 +90,25 @@ enum AgentTools {
                 ["name": "url", "type": "string", "description": "要抓取的完整网址（含 https://）", "required": true],
             ]
         ),
+        funcDef(
+            name: "generate_image",
+            desc: """
+            用本机生图引擎生成一张图片，产物落在本机并把绝对路径返回给你。**要图片就用它**。
+            不要用 curl / wget 去下载网络图片，也不要自己写 Python 脚本去放大或合成——
+            那产出的不是本机生成的图，而且路径常常写错。
+            这一步通常要 1–4 分钟，比其它工具慢，属于正常现象。
+            """,
+            params: [
+                ["name": "prompt", "type": "string", "description": "画面描述，英文通常更准。写清主体、场景、光线、风格", "required": true],
+                ["name": "path", "type": "string", "description": "输出文件的绝对路径。不给就写到生图目录的 runs/ 下。例：/Users/x/Desktop/cat.png", "required": false],
+                ["name": "width", "type": "integer", "description": "宽，默认 768。必须是 64 的整数倍（Qwen 族 32）", "required": false],
+                ["name": "height", "type": "integer", "description": "高，默认 768", "required": false],
+                ["name": "steps", "type": "integer", "description": "采样步数，默认按该模型的推荐值（一般 8–30）。越大越慢越细", "required": false],
+                ["name": "seed", "type": "integer", "description": "随机种子。给定值可复现同一张图；不给则随机", "required": false],
+                ["name": "negative", "type": "string", "description": "反向提示词：不希望出现的元素", "required": false],
+                ["name": "model", "type": "string", "description": "权重 id，一般不用填。默认用用户在生图页选的那套", "required": false],
+            ]
+        ),
     ]
 
     private static func funcDef(name: String, desc: String, params: [[String: Any]]) -> [String: Any] {
@@ -125,9 +144,16 @@ enum AgentTools {
 /// 因此写/命令操作必须依赖上层的用户确认（confirmTool）来兜底，不能静默执行。
 enum AgentExecutor {
 
+    /// 生图执行器由上层注入。这样 Agent 层不必 import 生图那套类型
+    /// （ImgCatalog / ImgRuntime / sd-cli 都在另一个文件里，而且不进单元测试的编译单元）。
+    /// nil 表示本机没有可用的生图运行时，此时工具调用要给出明确原因而不是静默失败。
+    static var imageRunner: (([String: String]) async -> ToolResult)?
+
     /// 执行一条工具调用，返回结果。
-    /// 纯读操作（read/list/search）直接执行；写文件/命令由上层确认后再调用到这里。
-    static func execute(_ call: ToolCall) -> ToolResult {
+    /// 纯读操作（read/list/search）直接执行；写文件/命令/生图由上层确认后再调用到这里。
+    ///
+    /// 之所以是 async：生图要跑几分钟，同步实现会把主线程一起冻住。
+    static func execute(_ call: ToolCall) async -> ToolResult {
         switch call.name {
         case "read_file":
             return readFile(call.arguments)
@@ -141,6 +167,12 @@ enum AgentExecutor {
             return runCommand(call.arguments)
         case "read_web":
             return readWeb(call.arguments)
+        case "generate_image":
+            guard let runner = imageRunner else {
+                return ToolResult(name: "generate_image", ok: false,
+                                  output: "本机没有可用的生图运行时 sd-cli，无法出图。")
+            }
+            return await runner(call.arguments)
         default:
             return ToolResult(name: call.name, ok: false, output: "未知工具：\(call.name)")
         }
