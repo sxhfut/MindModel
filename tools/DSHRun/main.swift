@@ -18,6 +18,12 @@ guard !args.isEmpty else {
     print("用法: dshrun \"任务\"   （或用 DSH_MODEL / DSH_BASE / DSH_KEY 指定模型与端点）")
     exit(2)
 }
+// `--hint` 只打印 App 会注入到任务前的那段环境说明，便于命令行复核文案本身，
+// 也让 CLI 验证与 App 里真正跑的路径保持一致（否则「命令行通、App 不通」无从排查）。
+if args.first == "--hint" {
+    print(DSHResearch.hint(), terminator: "")
+    exit(0)
+}
 let task = args.joined(separator: " ")
 let env = ProcessInfo.processInfo.environment
 let model = env["DSH_MODEL"] ?? "qwen3-30b-a3b"
@@ -45,7 +51,7 @@ let ep = BackendEndpoint(id: "cli", label: "oMLX", kind: .openAICompat,
 let sessionsRoot = NSTemporaryDirectory() + "mm-dsh-cli-sessions"
 let patch: String
 do {
-    patch = try DSHClient.writePatch(model: model, sessionsRoot: sessionsRoot)
+    patch = try DSHClient.writePatch(model: model, sessionsRoot: sessionsRoot, cwd: cwd)
 } catch {
     print("写覆盖层失败：\(error.localizedDescription)")
     exit(2)

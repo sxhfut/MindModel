@@ -177,7 +177,7 @@ do {
 
 print("\n== 覆盖层 YAML ==")
 do {
-    let y = DSHClient.patchYAML(model: "qwen3-30b-a3b", sessionsRoot: "/tmp/mm-sessions")
+    let y = DSHClient.patchYAML(model: "qwen3-30b-a3b", sessionsRoot: "/tmp/mm-sessions", cwd: "/tmp/work")
     contains(y, "- id: agent-default-model", "含默认模型条目")
     contains(y, "model: qwen3-30b-a3b", "模型名写进去了")
     contains(y, "- id: sessions", "含会话根条目")
@@ -187,7 +187,7 @@ do {
     ok(y.contains("\n  config:\n    provider: deepseek-official\n    model: qwen3-30b-a3b"),
        "config 两格、provider/model 四格且顺序正确")
 
-    let p = try? DSHClient.writePatch(model: "m1", sessionsRoot: "/tmp/s1")
+    let p = try? DSHClient.writePatch(model: "m1", sessionsRoot: "/tmp/s1", cwd: "/tmp/w1")
     ok(p != nil, "writePatch 能落盘")
     if let p { ok(FileManager.default.fileExists(atPath: p), "落盘路径存在：\(p)") }
 }
@@ -503,6 +503,39 @@ do {
     eq(AgentEngine.dsh.label, "DeepSeek Harness", "dsh 标签")
     ok(AgentEngine.dsh.hint.contains("子代理"), "dsh 的说明提到子代理")
     eq(AgentEngine(rawValue: "dsh"), .dsh, "rawValue 可反解（用于持久化）")
+}
+
+
+print("\n== 科研检索说明（DSHResearch） ==")
+do {
+    let h = DSHResearch.hint()
+    ok(h.contains("web_fetch"), "指向 web_fetch（web_search 本机没凭据）")
+    ok(h.contains("401"), "写明 401 的原因，避免它反复重试网页搜索")
+    ok(h.contains("export.arxiv.org") && h.contains("api.crossref.org")
+       && h.contains("api.semanticscholar.org"), "三个免凭据的学术接口都给了")
+    ok(h.contains("https"), "要求 https（http 会跨域重定向失败，实测过）")
+    ok(h.contains("DOI") || h.contains("arXiv id"), "要求每条带可点开标识")
+    ok(h.contains("编造"), "明确禁止编造引用")
+    ok(!h.contains("任务："), "不带任务位（任务位由生图那段/调用方给，避免两段说明抢同一个标记）")
+    // 覆盖层：沙箱收紧 + approval 保持 never（SDK 无法回话，设 ask 会卡死）
+    let y = DSHClient.patchYAML(model: "m", sessionsRoot: "/tmp/s", cwd: "/tmp/w")
+
+    ok(y.contains("policy: never"), "approval 保持 never，避免需要批准时卡死")
+    ok(!y.contains("sandbox-policy"), "覆盖层不碰沙箱（macOS 27 上 sandbox-exec 被禁，非 full 模式启动即断）")
+    ok(y.contains("- id: approval"), "按插件 id 打 approval 补丁")
+    // 环境：不设 DSH_PERMISSION_MODE，否则启动失败
+    let env = DSHClient.environment(for: BackendEndpoint(id: "x", label: "oMLX",
+        kind: .openAICompat, baseURL: "http://127.0.0.1:8099", apiKey: "k"))
+    ok(env["DSH_PERMISSION_MODE"] == nil, "不设 DSH_PERMISSION_MODE（设了会 SANDBOX_UNAVAILABLE 直接断）")
+    ok(y.contains("root: /tmp/s"), "会话根仍按参数写入（原有行为没被破坏）")
+
+    // 沙箱收紧没能落地：macOS 27 上 sandbox-exec 被禁（sandbox_apply: Operation not permitted），
+    // 任何非 full-access 模式都让 dsh 启动即断。所以补丁里不该再出现 sandbox-policy，
+    // 下面那条「覆盖层不碰沙箱」的断言就是防有人再把它加回来。
+    ok(!y.contains("workspaceRoot"), "补丁不写 workspaceRoot（沙箱这条路走不通，见上面的取舍）")
+    ok(DSHClient.yamlScalar(#"/Users/a b/x"#) == #""/Users/a b/x""#, "含空格路径被引号包住")
+    ok(DSHClient.yamlScalar(#"a"b"#) == #""a\"b""#, "双引号被转义")
+
 }
 
 print("\n===== \(pass) 通过 / \(fail) 失败 =====")

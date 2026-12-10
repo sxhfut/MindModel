@@ -3549,6 +3549,10 @@ struct AgentView: View {
             // 用户关心的是「东西在哪」，过程是次要的。
             if !s.agentArtifacts.isEmpty { DeliveryCard() }
 
+            // 引用核验：只在有 markdown 交付物时出现。
+            // 提示词压不住编造——实测它会给真实 arXiv 号安上假标题，所以要有机器闸门。
+            if !s.citeCandidates.isEmpty { CiteAuditCard() }
+
             // 步骤记录
             if s.agentSteps.isEmpty {
                 Card {
@@ -3721,6 +3725,76 @@ struct DSHPanel: View {
 ///
 /// 图片给缩略图（这类交付物看一眼就知道对不对），其它文件给一行名字 + 大小。
 /// 全部可点：点缩略图用默认程序打开，右键菜单或右上按钮在访达里定位。
+struct CiteAuditCard: View {
+    @EnvironmentObject var s: AppState
+
+    private var bad: Int {
+        s.citeResults.filter { $0.verdict == .mismatch || $0.verdict == .notFound }.count
+    }
+
+    private func tint(_ v: CiteVerdict) -> Color {
+        switch v {
+        case .ok: return T.good
+        case .mismatch, .notFound: return T.bad
+        case .unknown: return T.warn
+        }
+    }
+
+    var body: some View {
+        Card {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Text("引用核验").font(.system(size: 13, weight: .medium))
+                    Text("对 arXiv id / DOI 逐个解析，并比对笔记里写的标题")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                    Spacer()
+                    if !s.citeSummary.isEmpty {
+                        Text(s.citeSummary)
+                            .font(.system(size: 11))
+                            .foregroundStyle(bad > 0 ? T.bad : .secondary)
+                            .lineLimit(1)
+                    }
+                    Button(s.citeRunning ? "核验中…" : (s.citeResults.isEmpty ? "核验" : "重新核验")) {
+                        s.auditAgentCitations()
+                    }
+                    .buttonStyle(.bordered).controlSize(.small)
+                    .disabled(s.citeRunning)
+                }
+
+                if !s.citeResults.isEmpty {
+                    Text("核验对象：\(s.citeFile)")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.secondary).lineLimit(1).truncationMode(.head)
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(Array(s.citeResults.prefix(8).enumerated()), id: \.offset) { _, r in
+                            HStack(alignment: .top, spacing: 6) {
+                                Text(r.verdict.label)
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(tint(r.verdict))
+                                    .frame(width: 62, alignment: .leading)
+                                Text(CitationAudit.line(r))
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                    if s.citeResults.count > 8 {
+                        Text("另有 \(s.citeResults.count - 8) 条未展开（命令行的 citeaudit 可看全）")
+                            .font(.system(size: 10)).foregroundStyle(.secondary)
+                    }
+                    if bad > 0 {
+                        Text("有问题的条目不能进论文或申报书：标识真实但标题错配，比编号更隐蔽。")
+                            .font(.system(size: 11)).foregroundStyle(T.bad)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+        }
+    }
+}
+
 struct DeliveryCard: View {
     @EnvironmentObject var s: AppState
 

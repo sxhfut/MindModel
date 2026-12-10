@@ -373,6 +373,12 @@ final class AppState: ObservableObject {
     /// 否则智能体凡是"读过"的旧文件都会被当成产物。
     @Published var agentStartedAt = Date()
     /// 「展开其余 N 条」是一次性的查看动作，不落盘：换任务后仍从精简看起
+    /// 引用核验结果。agent 写完文献笔记后由用户点一次核验——提示词压不住编造，
+    /// 实测它会把真实 arXiv 号安上假标题（2305.12345 是黑洞物理论文）。
+    @Published var citeResults: [CiteResult] = []
+    @Published var citeSummary = ""
+    @Published var citeRunning = false
+    @Published var citeFile = ""
     @Published var agentAllSteps = false
     /// 本轮真实落到磁盘上的产物（图片、文档、代码…）
     @Published var agentArtifacts: [URL] = []
@@ -470,6 +476,34 @@ final class AppState: ObservableObject {
                       detail: "第一行是 alpha line。", session: "child-3f9a2c71"),
         ]
         agentArtifacts = Self.demoArtifacts()
+
+        // 引用核验的造数：直接给结论，不去打网络（截图不该依赖外网可达性）。
+        // 数据取自 2026-12-10 的真实核验结果——dsh 写过一份笔记，三个 arXiv 号真实存在
+        // 但内容完全错配，三个 DOI 全是 404。这里照抄，正是卡片要拦下来的样子。
+        citeFile = "notes.md"
+        citeResults = [
+            CiteResult(
+                citation: Citation(claimedTitle: "Continuous Emotion Recognition via Multimodal Fusion of Physiological Signals",
+                                   arxivID: "2305.12345", doi: nil,
+                                   sourceLine: "- **arXiv ID**: arXiv:2305.12345v2"),
+                verdict: .mismatch,
+                actualTitle: "Overspinning a rotating black hole in semiclassical gravity with type-A trace anomaly",
+                note: "arXiv:2305.12345 真实标题与笔记不符（覆盖 0%）"),
+            CiteResult(
+                citation: Citation(claimedTitle: "Constructivist Emotion Modeling",
+                                   arxivID: nil, doi: "10.1038/s41598-022-23456-w",
+                                   sourceLine: "- **DOI**: 10.1038/s41598-022-23456-w"),
+                verdict: .notFound, actualTitle: nil,
+                note: "Crossref 里没有 DOI 10.1038/s41598-022-23456-w"),
+            CiteResult(
+                citation: Citation(claimedTitle: "Towards affective computing that works for everyone",
+                                   arxivID: "2309.10780", doi: nil,
+                                   sourceLine: "- **arXiv ID**: arXiv:2309.10780v1"),
+                verdict: .ok,
+                actualTitle: "Towards affective computing that works for everyone",
+                note: "arXiv:2309.10780 标题吻合（覆盖 100%）"),
+        ]
+        citeSummary = CitationAudit.summary(citeResults)
     }
 
     /// 截图核对用的假交付物：真的在临时目录造两张 PNG 与一个 md。
@@ -2863,6 +2897,46 @@ final class AppState: ObservableObject {
         ChatStore.imageBase64(sessionID: chatSessionID, ref: ref)
     }
 
+    // MARK: 引用核验
+
+    /// 本轮交付物里的 markdown 文件
+    var citeCandidates: [URL] {
+        agentArtifacts.filter { $0.pathExtension.lowercased() == "md" }
+    }
+
+    /// 核验这些 markdown 里的 arXiv id / DOI，把逐条结论摊给用户。
+    /// 为什么必须人工点：核验要打网络，任务一结束就自动跑会让「空闲」状态骗人。
+    func auditAgentCitations() {
+        guard let f = citeCandidates.last else {
+            toast = "本轮没有 markdown 交付物可核验"
+            return
+        }
+        guard let text = try? String(contentsOf: f, encoding: .utf8) else {
+            toast = "读不出 \(f.lastPathComponent)"
+            return
+        }
+        citeFile = f.lastPathComponent
+        citeRunning = true
+        citeSummary = ""
+        citeResults = []
+        Task { [weak self] in
+            let r = await CitationAudit.audit(markdown: text) { url in
+                var req = URLRequest(url: url)
+                req.timeoutInterval = 25
+                req.setValue("MindModel/1.0 (citation audit)", forHTTPHeaderField: "User-Agent")
+                guard let (d, resp) = try? await URLSession.shared.data(for: req),
+                      let http = resp as? HTTPURLResponse else { return nil }
+                return (http.statusCode, String(data: d, encoding: .utf8) ?? "")
+            }
+            await MainActor.run {
+                guard let self else { return }
+                self.citeResults = r
+                self.citeSummary = CitationAudit.summary(r)
+                self.citeRunning = false
+            }
+        }
+    }
+
     func renameChat(_ id: String, to title: String) {
         let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty, var s = ChatStore.load(id) else { return }
@@ -3019,7 +3093,7 @@ final class AppState: ObservableObject {
 
         let patch: String
         do {
-            patch = try DSHClient.writePatch(model: model, sessionsRoot: root)
+            patch = try DSHClient.writePatch(model: model, sessionsRoot: root, cwd: cwd)
         } catch {
             agentError = "写 dsh 覆盖层失败：\(error.localizedDescription)"
             return
@@ -3060,9 +3134,13 @@ final class AppState: ObservableObject {
 
         // 把本机生图能力交给 dsh：写一个钉好权重的命令，并在任务前说明怎么用。
         // 不这么做时，实测它会去 curl 网图再 PIL 放大——产出的不是本机生成的图。
-        var dispatched = task
+        // 科研检索的路子也一并交代：web_search 在本机没有凭据（实测 401），
+        // 而 web_fetch + 学术 API 免凭据可用。不给这段说明，它会一直撞 401。
+        var dispatched = DSHResearch.hint() + task
+        agentSteps.append(AgentStep(kind: .thought, title: "检索路径已就位",
+                                    detail: "学术检索走 web_fetch + arXiv/Crossref/S2，跳过没有凭据的网页搜索。"))
         if let cli = ImgAgentTool.installCLI() {
-            dispatched = ImgAgentTool.cliHint(cli) + task
+            dispatched = DSHResearch.hint() + ImgAgentTool.cliHint(cli) + task
             agentSteps.append(AgentStep(kind: .thought, title: "生图命令已就位",
                                         detail: "需要图片时它会用 \(cli)，而不是去下网图。"))
         }

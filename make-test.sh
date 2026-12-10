@@ -73,3 +73,15 @@ echo "    build/tools/imagent"
 echo
 echo "==> 生图注入文案（Sources/ImageGen.swift · cliHint）"
 build/tools/imagent --selftest
+
+echo
+echo "==> 重建引用核验工具"
+swiftc -O -swift-version 5 \
+  -target arm64-apple-macos14.0 \
+  Sources/CitationAudit.swift tools/CiteAudit/main.swift \
+  -o build/tools/citeaudit 2>/dev/null
+echo "    build/tools/citeaudit"
+
+echo
+echo "==> 引用核验（Sources/CitationAudit.swift）"
+build/tools/citeaudit --selftest
