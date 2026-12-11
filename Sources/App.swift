@@ -3131,7 +3131,7 @@ final class AppState: ObservableObject {
         let patch: String
         do {
             patch = try DSHClient.writePatch(model: model, sessionsRoot: root, cwd: cwd,
-                                             disableThinking: DSHClient.disableThinking(for: ep))
+                                             disableThinking: DSHClient.disableThinking(for: ep, model: model))
         } catch {
             agentError = "写 dsh 覆盖层失败：\(error.localizedDescription)"
             return

@@ -116,7 +116,7 @@ let sessionsRoot = NSTemporaryDirectory() + "mm-dsh-cli-sessions"
 let patch: String
 do {
     patch = try DSHClient.writePatch(model: model, sessionsRoot: sessionsRoot, cwd: cwd,
-                                     disableThinking: DSHClient.disableThinking(for: ep))
+                                     disableThinking: DSHClient.disableThinking(for: ep, model: model))
 } catch {
     print("写覆盖层失败：\(error.localizedDescription)")
     exit(2)

@@ -493,13 +493,47 @@ dsh 的技能发现只扫四个根：
     reasoningEffort: off
 ```
 
-只在**本地端点**写这一段（`DSHClient.disableThinking(for:)`），云端不动——
-她的 dsh CLI 要保留 thinking。修完实测：
+但**不能一律关**：模型自己声明了 thinking 的，关掉是白掉质量。判据在
+`POST /api/show` 的 `capabilities` 里（`/api/tags` 的 config blob 没有这个字段，
+2026-12 实测）——`Sources/OllamaCaps.swift` 探一次、带 1.5 秒超时、按模型缓存：
+
+| 模型 | capabilities | 处置 |
+|---|---|---|
+| `qwen25-3b-q4km` | tools, completion | 关 thinking（被塞档位会 400） |
+| `qwen4-35b-a3b-uncensored-q8_0`（Q8_0, 55.5B） | tools, **thinking**, completion, vision | 保留 |
+| `mindchan-30b` | tools, **thinking**, completion | 保留 |
+
+所以 `DSHClient.disableThinking(for:model:probe:)` 的判据是「模型声明了没有」，
+不是「本地还是云端」；云端一律不动，她的 dsh CLI 要保留 thinking。
+修完实测：
 
 ```
 [答复] 1 + 1 等于 2。
 耗时 4.6s            ← 之前是 0.7s + 无答复
 ```
+
+### 7.3.1 顺带做了鹈鹕测试（pelican test）
+
+`qwen4-35b-a3b-uncensored-q8_0`（Q8_0，55.5B，MoE）本机能跑。两种跑法都过：
+
+| 跑法 | 耗时 | 结果 |
+|---|---|---|
+| 直接打 Ollama `/v1/chat/completions`，thinking 开 | 72.7s / 4999 token | 完整：红车架、辐条轮、车座、曲柄脚踏、大喙喉囊、腿踩踏板 |
+| 走 MindModel 的 dsh 智能体（自己 `write` 落盘） | 95.9s | 同一套部件都在，还自己写了接地阴影 |
+
+一个对照（同一提示、`temperature 0.6`、各跑一次，**单次样本**）：
+把 `reasoning_effort` 关掉后，车座没画出来、鸟腿和车架粘成一片、轮辐也简化了。
+方向上支持「35B 这类模型该保留 thinking」，但不足以当成统计结论。
+
+顺带暴露两个交付物扫描器的漏洞，都已修：
+
+1. **后缀表里没有 `svg`** —— 文件老老实实落盘了，卡片却报「交付物 0 个」。
+   SVG 是矢量图，魔数校验（读前 12 字节认 PNG/JPEG）对它一律判假，
+   所以它既不能进 `isImage`，也不能被漏掉：单列进后缀表、不进 `isImage`。
+2. **依赖目录的副产物混进交付物** —— agent 为了渲染 SVG 自己
+   `pip install cairosvg`，安装过程摸了一遍 `site-packages`，
+   卡片上冒出「文件 · .../cairosvg/surface.py」。现在 `/site-packages/`、
+   `/node_modules/`、`/__pycache__/`、`/.venv/` 这些路径直接跳过。
 
 ### 7.4 这一节的三个坑
 

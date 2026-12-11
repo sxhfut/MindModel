@@ -40,7 +40,7 @@ echo
 echo "==> dsh 桥（Sources/DSHBridge.swift）"
 swiftc -O -swift-version 5 \
   -target arm64-apple-macos14.0 \
-  Sources/Backends.swift Sources/Agent.swift Sources/DSHBridge.swift Sources/ResearchSkills.swift tools/DSHTests/main.swift \
+  Sources/Backends.swift Sources/Agent.swift Sources/DSHBridge.swift Sources/ResearchSkills.swift Sources/OllamaCaps.swift tools/DSHTests/main.swift \
   -o "$OUT/dshtests"
 "$OUT/dshtests"
 
@@ -57,7 +57,7 @@ echo
 echo "==> 重建 dsh 跑批工具（验证 Swift 侧桥，不是验证协议）"
 swiftc -O -swift-version 5 \
   -target arm64-apple-macos14.0 \
-  Sources/Backends.swift Sources/Agent.swift Sources/DSHBridge.swift Sources/ResearchSkills.swift tools/DSHRun/main.swift \
+  Sources/Backends.swift Sources/Agent.swift Sources/DSHBridge.swift Sources/ResearchSkills.swift Sources/OllamaCaps.swift tools/DSHRun/main.swift \
   -o build/tools/dshrun 2>/dev/null
 echo "    build/tools/dshrun"
 echo

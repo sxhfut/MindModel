@@ -199,12 +199,27 @@ do {
     contains(yt, "- id: llm-deepseek", "关 thinking 打的是适配器插件（唯一真管用的位置）")
     contains(yt, "thinking: disabled", "写 thinking: disabled")
     contains(yt, "reasoningEffort: off", "同时写 reasoningEffort: off（适配器要求两者配套）")
-    ok(DSHClient.disableThinking(for: BackendEndpoint(id: "l", label: "Ollama", kind: .ollamaNative,
-                                                     baseURL: "http://127.0.0.1:11434", apiKey: "")),
-       "本地端点关 thinking")
+    // 判据是「模型自己声明了 thinking 没有」，不是「本地还是云端」：
+    // 不支持 thinking 的模型被塞 reasoning_effort 会 400，而 dsh 收到 400 静默转 idle；
+    // 支持 thinking 的模型（qwen4-35b / mindchan-30b）关掉会明显掉质量。
+    let localEp = BackendEndpoint(id: "l", label: "Ollama", kind: .ollamaNative,
+                                  baseURL: "http://127.0.0.1:11434", apiKey: "")
+    let noThink = DSHClient.disableThinking(for: localEp, model: "qwen25-3b") { _, _ in ["tools", "completion"] }
+    ok(noThink, "模型不声明 thinking → 关掉（否则 Ollama 400、界面无反应）")
+    let hasThink = DSHClient.disableThinking(for: localEp, model: "qwen4-35b") { _, _ in
+        ["tools", "thinking", "completion", "vision"]
+    }
+    ok(!hasThink, "模型声明了 thinking → 保留（关掉会掉质量，鹈鹕测试实测）")
+    ok(DSHClient.disableThinking(for: localEp, model: "x") { _, _ in nil },
+       "探不到能力 → 保守关掉")
     ok(!DSHClient.disableThinking(for: BackendEndpoint(id: "c", label: "DeepSeek", kind: .openAICompat,
-                                                      baseURL: "https://api.deepseek.com", apiKey: "k")),
+                                                      baseURL: "https://api.deepseek.com", apiKey: "k"),
+                                 model: "deepseek-v4-pro") { _, _ in ["thinking"] },
        "云端不动，保留用户设置")
+    ok(DSHClient.disableThinking(for: BackendEndpoint(id: "m", label: "oMLX", kind: .openAICompat,
+                                                      baseURL: "http://127.0.0.1:8099", apiKey: ""),
+                                 model: "x") { _, _ in ["thinking"] },
+       "本地但不是 Ollama（探不到能力）→ 保守关掉")
     ok(!y.contains("\t"), "YAML 里不能有 tab（tab 缩进会让整条 patch 静默失效）")
     // 缩进必须两格且层级正确（实测 cat -A 核对过：`  config:` / `    provider:`）
     ok(y.contains("\n  config:\n    provider: deepseek-official\n    model: qwen3-30b-a3b"),
@@ -433,6 +448,28 @@ do {
        "占位 png（内容是文本）不算交付物")
     ok(DSHArtifactScanner.isRealImage(img), "真 PNG 认得出")
     ok(!DSHArtifactScanner.isRealImage(fake), "文本冒充的 PNG 认得出")
+
+    // SVG：矢量图，不是光栅图（2026-12 实测漏过）
+    // 让 35B 用 SVG 画鹈鹕，文件老老实实落盘了，卡片却报「交付物 0 个」——
+    // 原因是后缀表里没有 svg，路径在入口就被过滤掉了。
+    let svgFile = touch("pelican.svg",
+                        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><circle cx=\"5\" cy=\"5\" r=\"4\"/></svg>")
+    steps.append(AgentStep(kind: .result, title: "工具结果", detail: "<path>\(svgFile.path)</path>"))
+    ok(DSHArtifactScanner.scan(steps: steps, since: since).contains(svgFile),
+       "svg 算交付物（后缀表里漏过它，实测报「交付物 0 个」）")
+    ok(!DSHArtifactScanner.isImage(svgFile), "svg 不当光栅图（魔数校验对它一律判假，会误删）")
+
+    // 依赖目录里的文件不算产物。实测：agent 渲染 SVG 时自己 pip install cairosvg，
+    // 安装过程摸了一遍 site-packages，卡片上冒出「文件 · .../cairosvg/surface.py」。
+    let pkg = tmp.appendingPathComponent("site-packages/cairosvg/surface.py")
+    try? FileManager.default.createDirectory(at: pkg.deletingLastPathComponent(),
+                                             withIntermediateDirectories: true)
+    try? "x = 1\n".write(to: pkg, atomically: true, encoding: .utf8)
+    steps.append(AgentStep(kind: .result, title: "工具结果", detail: pkg.path))
+    ok(!DSHArtifactScanner.scan(steps: steps, since: since).contains(pkg),
+       "site-packages 里的 .py 不算交付物（装包的副产物）")
+    ok(DSHArtifactScanner.isDependencyPath("/x/node_modules/a/index.js"), "node_modules 也算依赖目录")
+    ok(!DSHArtifactScanner.isDependencyPath("/tmp/pelican.svg"), "普通路径不误判")
 
     print("-- 魔数识别")
     func magicFile(_ name: String, _ bytes: [UInt8]) -> URL {

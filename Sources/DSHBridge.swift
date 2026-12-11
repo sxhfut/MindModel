@@ -219,6 +219,10 @@ enum DSHArtifactScanner {
     static let extensions: Set<String> = [
         "png", "jpg", "jpeg", "webp", "gif", "heic", "bmp", "tiff",
         "pdf", "md", "txt", "csv", "json", "html",
+        // svg 单独列：它是矢量图、不是光栅图，魔数校验对它会一律判假
+        // （`<svg` 开头对不上 PNG/JPEG 那几种头）。2026-12 实测：让 35B 用 SVG
+        // 画鹈鹕，文件老老实实落盘了，卡片却显示「交付物 0 个」——就是这个漏洞。
+        "svg",
         "docx", "xlsx", "pptx", "zip",
         "swift", "py", "js", "ts", "sh",
     ]
@@ -310,6 +314,10 @@ enum DSHArtifactScanner {
 
                 let ext = (p as NSString).pathExtension.lowercased()
                 guard extensions.contains(ext) else { continue }
+                // 依赖目录里的文件不算交付物。实测：让 agent 渲染 SVG 时它自己
+                // `pip install cairosvg`，安装过程把 site-packages 里的 .py 全摸了一遍，
+                // 卡片上就冒出「文件 · .../cairosvg/surface.py」这种谁都不要的东西。
+                if isDependencyPath(p) { continue }
                 let attrs = try? FileManager.default.attributesOfItem(atPath: p)
                 guard let attrs,
                       (attrs[.type] as? FileAttributeType) == .typeRegular,
@@ -329,6 +337,15 @@ enum DSHArtifactScanner {
         }
 
         return found.sorted { $0.1 > $1.1 }.prefix(limit).map { $0.0 }
+    }
+
+    /// 依赖目录：产物里出现这些路径，多半是「装包 / 编译」的副产物，不是用户要的东西。
+    static func isDependencyPath(_ path: String) -> Bool {
+        for m in ["/site-packages/", "/node_modules/", "/.git/", "/dist-packages/",
+                  "/.venv/", "/venv/", "/__pycache__/", "/.build/"] where path.contains(m) {
+            return true
+        }
+        return false
     }
 
     static func isImage(_ url: URL) -> Bool {
@@ -728,8 +745,25 @@ final class DSHClient {
     /// `reasoning_effort: high` 直接 400，而 dsh 收到 400 后静默转 idle。
     /// 所以本地一律关掉：要推理档位得等模型自己支持 thinking，
     /// 这里替它猜只会换来「点了开始没反应」。云端保持默认，不越权改用户设置。
-    static func disableThinking(for endpoint: BackendEndpoint) -> Bool {
-        endpoint.isLocal
+    static func disableThinking(for endpoint: BackendEndpoint, model: String,
+                               probe: (String, String) -> Set<String>? = { base, model in
+                                   OllamaCapabilities.probe(base, model)
+                               })
+        -> Bool {
+        guard endpoint.isLocal else { return false }
+        // 只有 Ollama 有这个自省接口。oMLX 之类的 OpenAI 兼容端点探不到能力，
+        // 保守关掉：不同实现对未知字段的处理差别太大，宁可少一段推理，
+        // 也不要「启动就 400、界面毫无反应」。
+        guard endpoint.kind == .ollamaNative else { return true }
+        guard let caps = probe(endpoint.normalizedBase, model) else { return true }
+        // 模型自己声明了 thinking 就别关。判据来自 `POST /api/show` 的 capabilities，
+        // 不是「本地还是云端」：qwen4-35b / mindchan-30b 声明了 thinking，
+        // qwen25-3b 没有——后者被塞 reasoning_effort 会直接 400。
+        //
+        // 「别关」不只是为了不报错，质量上也有对照（鹈鹕测试，同一提示、temperature 0.6、
+        // 各跑一次）：开着 thinking 那份轮辐、车座、腿与踏板的接触关系都对；
+        // 关掉后车座直接没画、鸟腿和车架粘成一片。单次样本，只作方向性证据。
+        return !caps.contains("thinking")
     }
 
     /// 覆盖层正文。抽成纯函数是为了能单测：YAML 缩进错一格，
