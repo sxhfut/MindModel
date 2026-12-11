@@ -3824,8 +3824,15 @@ struct CiteAuditCard: View {
 struct DeliveryCard: View {
     @EnvironmentObject var s: AppState
 
-    private var images: [URL] { s.agentArtifacts.filter { DSHArtifactScanner.isImage($0) } }
-    private var others: [URL] { s.agentArtifacts.filter { !DSHArtifactScanner.isImage($0) } }
+    private var videos: [URL] { s.agentArtifacts.filter { DSHArtifactScanner.isVideo($0) } }
+    private var images: [URL] {
+        s.agentArtifacts.filter { DSHArtifactScanner.isImage($0) && !DSHArtifactScanner.isVideo($0) }
+    }
+    private var others: [URL] {
+        s.agentArtifacts.filter {
+            !DSHArtifactScanner.isImage($0) && !DSHArtifactScanner.isVideo($0)
+        }
+    }
 
     /// 每行最多 4 张。攒多了不该把页面撑向右侧，也不该强迫用户横向滚动。
     private var imageRows: [[URL]] {
@@ -3858,6 +3865,14 @@ struct DeliveryCard: View {
                                 Spacer(minLength: 0)
                             }
                         }
+                    }
+                }
+
+                // 视频单列：GIF 能当图片显示首帧，MP4 不行——它落在「其它文件」里
+                // 只有一行文件名，用户根本不知道里面是刚才那个动画。
+                if !videos.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(videos, id: \.self) { u in videoRow(u) }
                     }
                 }
 
@@ -3906,6 +3921,39 @@ struct DeliveryCard: View {
                 NSPasteboard.general.setString(u.path, forType: .string)
             }
         }
+    }
+
+    /// 视频产物一行：胶片图标 + 文件名 + 大小 + 时长（能读就读，读不到不编）。
+    private func videoRow(_ u: URL) -> some View {
+        HStack(spacing: 10) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color.primary.opacity(0.06))
+                    .frame(width: 44, height: 30)
+                Image(systemName: "play.rectangle.fill")
+                    .font(.system(size: 14)).foregroundStyle(T.accent)
+            }
+            VStack(alignment: .leading, spacing: 1) {
+                Text(u.lastPathComponent)
+                    .font(.system(size: 12)).lineLimit(1).truncationMode(.middle)
+                Text(videoMeta(u)).font(.system(size: 10.5)).foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+            Button("播放") { NSWorkspace.shared.open(u) }
+                .buttonStyle(.bordered).controlSize(.mini)
+            Button("定位") { NSWorkspace.shared.activateFileViewerSelecting([u]) }
+                .buttonStyle(.bordered).controlSize(.mini)
+        }
+        .padding(.vertical, 3)
+    }
+
+    /// 只报文件大小，**不在视图里起子进程读时长**。
+    ///
+    /// 试过在 `videoMeta` 里同步调 `ffprobe`：带视频产物的智能体页一进离屏渲染就
+    /// SIGABRT（退出码 134，日志全空）。on-body 起子进程是 fork 类风险，
+    /// 而且真机上也确实会卡住主线程。要看时长就点「播放」，别在列表里做 I/O。
+    private func videoMeta(_ u: URL) -> String {
+        sizeLabel(u)
     }
 
     private func fileRow(_ u: URL) -> some View {

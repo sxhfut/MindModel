@@ -78,6 +78,18 @@ if args.first == "--validate-patch" {
     exit(bad == 0 ? 0 : 1)
 }
 
+// `--anim-cli` 打印动画命令的解析结果。给排查用：
+// 「App 里有、命令行没有」这种落差，靠这一行就能定位是哪一层没找到。
+if args.first == "--anim-cli" {
+    if let cli = Animation.installCLI() {
+        print("动画命令：\(cli)")
+        print("随包二进制：\(Animation.bundledBinary() ?? "（没找到）")")
+        exit(0)
+    }
+    print("没装成：找不到随包的 mm-anim（bundledBinary 返回 nil）")
+    exit(1)
+}
+
 if args.first == "--patch" {
     let local = BackendEndpoint(id: "l", label: "Ollama", kind: .ollamaNative,
                                 baseURL: "http://127.0.0.1:11434", apiKey: "")
@@ -141,7 +153,18 @@ var answer = ""
 var steps: [AgentStep] = []
 let t0 = Date()
 
-client.run(task: task, sessionId: "cli-" + UUID().uuidString.lowercased()) { u in
+// 与 App 里真正跑的路径保持一致：同样拼这几段环境说明。
+// 不一致的话会重演「命令行通、App 不通」——那正是这个工具当初存在的理由。
+// 注意 ImgAgentTool 在 ImageGen.swift 里，DSHRun 没链那个文件，
+// 所以生图那段说明在这里**故意缺失**（CLI 只验协议与动画命令，不验生图）。
+var dispatched = DSHResearch.hint()
+if let anim = Animation.installCLI() {
+    dispatched += Animation.agentHint(anim)
+    print("（已注入动画说明：\(anim)）")
+}
+dispatched += task
+
+client.run(task: dispatched, sessionId: "cli-" + UUID().uuidString.lowercased()) { u in
     switch u {
     case .ready(let v):
         print("[就绪] runtime \(v)  (+\(String(format: "%.2f", Date().timeIntervalSince(t0)))s)")

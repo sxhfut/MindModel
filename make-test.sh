@@ -57,7 +57,7 @@ echo
 echo "==> 重建 dsh 跑批工具（验证 Swift 侧桥，不是验证协议）"
 swiftc -O -swift-version 5 \
   -target arm64-apple-macos14.0 \
-  Sources/Backends.swift Sources/Agent.swift Sources/DSHBridge.swift Sources/ResearchSkills.swift Sources/OllamaCaps.swift tools/DSHRun/main.swift \
+  Sources/Backends.swift Sources/Agent.swift Sources/DSHBridge.swift Sources/ResearchSkills.swift Sources/OllamaCaps.swift Sources/Animation.swift tools/DSHRun/main.swift \
   -o build/tools/dshrun 2>/dev/null
 echo "    build/tools/dshrun"
 echo
@@ -101,3 +101,11 @@ echo "    build/tools/skilllink"
 echo
 echo "==> 科研技能接入（Sources/ResearchSkills.swift）"
 build/tools/skilllink --selftest
+
+echo
+echo "==> 动画链路（Sources/Animation.swift）"
+swiftc -O -swift-version 5 \
+  -target arm64-apple-macos14.0 \
+  Sources/Animation.swift tools/AnimTests/main.swift \
+  -o build/tools/animtests 2>/dev/null
+build/tools/animtests --selftest

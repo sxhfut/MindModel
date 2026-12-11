@@ -383,6 +383,8 @@ final class AppState: ObservableObject {
     @Published var citeFile = ""
     /// 科研技能接入状况（`ResearchSkills.install` 的结论，一行文字）
     @Published var skillLinkNote = ""
+    /// 动画命令是否就位（没有 `mm-anim` 时，提示里要说明「这轮生成不了动画」）
+    @Published var animCLINote = ""
     @Published var agentAllSteps = false
     /// 本轮真实落到磁盘上的产物（图片、文档、代码…）
     @Published var agentArtifacts: [URL] = []
@@ -555,9 +557,21 @@ final class AppState: ObservableObject {
         if !FileManager.default.fileExists(atPath: md.path) {
             try? "# 本轮结论\n\n非空行 3 / 4。\n".write(to: md, atomically: true, encoding: .utf8)
         }
-        return [dir.appendingPathComponent("hfut_rainy_1920x1080.png"),
-                dir.appendingPathComponent("hfut_rainy_original.png"),
-                md].filter { FileManager.default.fileExists(atPath: $0.path) }
+        // 视频产物：演示数据不该硬编码某台机器上的路径，所以由环境变量指一个真文件进来
+        // （截图核对「交付物卡片里的视频行」时用）。没有就跳过，卡片只显示图片与文档。
+        if let src = ProcessInfo.processInfo.environment["MM_DEMO_MP4"],
+           FileManager.default.fileExists(atPath: src) {
+            let dst = dir.appendingPathComponent((src as NSString).lastPathComponent)
+            try? FileManager.default.removeItem(at: dst)
+            try? FileManager.default.copyItem(atPath: src, toPath: dst.path)
+        }
+        var out = [dir.appendingPathComponent("hfut_rainy_1920x1080.png"),
+                   dir.appendingPathComponent("hfut_rainy_original.png"),
+                   md]
+        if let extra = ProcessInfo.processInfo.environment["MM_DEMO_MP4"] {
+            out.append(dir.appendingPathComponent((extra as NSString).lastPathComponent))
+        }
+        return out.filter { FileManager.default.fileExists(atPath: $0.path) }
     }
 
     /// 截图用的会话样例。刻意不调 persistCurrentChat——那是真写盘。
@@ -3189,10 +3203,20 @@ final class AppState: ObservableObject {
         var dispatched = DSHResearch.hint() + task
         agentSteps.append(AgentStep(kind: .thought, title: "检索路径已就位",
                                     detail: "学术检索走 web_fetch + arXiv/Crossref/S2，跳过没有凭据的网页搜索。"))
+        // 动画：本机没有视频模型，但「示意图动起来」这个需求很常见。
+        // 给它一个命令，比跟它解释「请自己装 cairosvg 再拼 ffmpeg」可靠得多——
+        // 实测后者既慢，还会把 site-packages 里的文件当交付物报上来。
+        let animCLI = Animation.installCLI()
+        animCLINote = animCLI != nil ? "动画命令已就位" : "未装 mm-anim"
         if let cli = ImgAgentTool.installCLI() {
             dispatched = DSHResearch.hint() + ImgAgentTool.cliHint(cli) + task
             agentSteps.append(AgentStep(kind: .thought, title: "生图命令已就位",
                                         detail: "需要图片时它会用 \(cli)，而不是去下网图。"))
+        }
+        if let anim = animCLI {
+            dispatched = dispatched + Animation.agentHint(anim)
+            agentSteps.append(AgentStep(kind: .thought, title: "动画命令已就位",
+                                        detail: "会动的东西走 SVG + \(anim)，不让它去装渲染库或拼 ffmpeg。"))
         }
 
         client.run(task: dispatched, sessionId: sessionId) { [weak self] u in

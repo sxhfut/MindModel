@@ -459,6 +459,15 @@ do {
        "svg 算交付物（后缀表里漏过它，实测报「交付物 0 个」）")
     ok(!DSHArtifactScanner.isImage(svgFile), "svg 不当光栅图（魔数校验对它一律判假，会误删）")
 
+    // 动画产物里的视频：必须能进交付物，而且要能和图片分开（GIF 当图片、MP4 当视频）
+    let vid = touch("pelican.mp4", "not really a video, just bytes")
+    steps.append(AgentStep(kind: .result, title: "工具结果", detail: vid.path))
+    let withVid = DSHArtifactScanner.scan(steps: steps, since: since)
+    ok(withVid.contains(vid), "mp4 算交付物（动画链路的产物）")
+    ok(DSHArtifactScanner.isVideo(vid), "mp4 判为视频")
+    ok(!DSHArtifactScanner.isImage(vid), "视频不当图片（不然缩略图会裂）")
+    ok(!DSHArtifactScanner.isVideo(img), "png 不误判成视频")
+
     // 依赖目录里的文件不算产物。实测：agent 渲染 SVG 时自己 pip install cairosvg，
     // 安装过程摸了一遍 site-packages，卡片上冒出「文件 · .../cairosvg/surface.py」。
     let pkg = tmp.appendingPathComponent("site-packages/cairosvg/surface.py")

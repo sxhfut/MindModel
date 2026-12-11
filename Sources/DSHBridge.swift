@@ -223,6 +223,9 @@ enum DSHArtifactScanner {
         // （`<svg` 开头对不上 PNG/JPEG 那几种头）。2026-12 实测：让 35B 用 SVG
         // 画鹈鹕，文件老老实实落盘了，卡片却显示「交付物 0 个」——就是这个漏洞。
         "svg",
+        // 动画产物：`mm-anim` 默认出 GIF 与 MP4。GIF 归图片（能直接显示首帧），
+        // MP4 这类视频单列一类，否则它会被当成「其它文件」只有一行文件名。
+        "mp4", "mov", "m4v", "webm",
         "docx", "xlsx", "pptx", "zip",
         "swift", "py", "js", "ts", "sh",
     ]
@@ -346,6 +349,11 @@ enum DSHArtifactScanner {
             return true
         }
         return false
+    }
+
+    /// 视频产物（动画链路出的短片）。GIF 不算在内——它能当图片直接显示。
+    static func isVideo(_ url: URL) -> Bool {
+        ["mp4", "mov", "m4v", "webm"].contains(url.pathExtension.lowercased())
     }
 
     static func isImage(_ url: URL) -> Bool {

@@ -354,6 +354,23 @@ build/tools/citeaudit 笔记.md        # 核验引用，有问题非零退出
 `llm-deepseek.thinking: disabled` + `reasoningEffort: off`（三个想当然的写法都已验证是死路，
 见文档）。修完实测 4.6 秒出答复。
 
+### 动画：模型写 SVG，本机转码
+
+本机没有视频扩散模型，`sd-cli` 只出静态图。所以「动画」这条链路的形状是
+**模型写 SMIL 动画 SVG → `mm-anim` 逐帧渲染 → ffmpeg 合成 GIF/MP4**：
+
+```bash
+mindmodel-anim --svg ball.svg --duration 2 --fps 12   # → ball.gif + ball.mp4
+```
+
+`mm-anim` 随包在 `Contents/MacOS/`，并在 `~/.mindmodel/bin/mindmodel-anim` 留一个
+不含空格的启动器；智能体启动时自动注入用法说明，不会自己去 `pip install` 渲染库
+或手拼 ffmpeg（实测三条路对比：给了命令 98.5 秒，不给 415 秒）。
+
+抽帧靠 Chrome/Edge/Chromium 的 headless（`pauseAnimations()` + `setCurrentTime(t)`
+精确 seek），合成靠 ffmpeg；两者缺哪一个都报明确错误、退出码 6，不会假装成功。
+交付物卡片里 GIF 归图片、MP4 单列视频行。细节与三个坑见 `docs/dsh-integration.md` §八。
+
 已知限制、踩坑记录与实测数据见 `docs/dsh-integration.md`。
 
 ## 架构

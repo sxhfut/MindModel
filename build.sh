@@ -29,7 +29,18 @@ swiftc -O -swift-version 5 \
   Sources/ImageGen.swift Sources/ImageGenView.swift Sources/MaskCanvas.swift \
   Sources/Backends.swift Sources/DSHBridge.swift Sources/CitationAudit.swift \
   Sources/ResearchSkills.swift Sources/OllamaCaps.swift \
+  Sources/Animation.swift \
   -o "$APP/Contents/MacOS/MindModel"
+
+echo "==> 动画命令行（mm-anim）"
+# 智能体在 bash 里调的就是它，经 ~/.mindmodel/bin/mindmodel-anim 转手。
+# 单独编一个可执行文件：这条命令要同步跑几十秒，不该把 SwiftUI 窗口拉起来。
+swiftc -O -swift-version 5 \
+  -target arm64-apple-macos14.0 \
+  Sources/Animation.swift tools/AnimCLI/main.swift \
+  -o "$APP/Contents/MacOS/mm-anim"
+chmod +x "$APP/Contents/MacOS/mm-anim"
+echo "    $(du -h "$APP/Contents/MacOS/mm-anim" | cut -f1)"
 
 echo "==> 生图运行时"
 # sd-cli 随包分发：用户拿到 .app 不需要装任何东西就能出图。
